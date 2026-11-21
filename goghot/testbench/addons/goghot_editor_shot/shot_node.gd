@@ -11,8 +11,8 @@ func _ready() -> void:
 	if not Engine.is_editor_hint() or not OS.has_environment("GOGHOT_SHOT_OUT"):
 		return
 	frames_left = int(OS.get_environment("GOGHOT_SHOT_FRAMES")) if OS.has_environment("GOGHOT_SHOT_FRAMES") else 600
-	if OS.get_environment("GOGHOT_SHOT_PREVIEW") == "0": # comparison shot: GoghotGI preview off
-		for n in get_parent().find_children("*", "GoghotGI", true, false):
+	if OS.get_environment("GOGHOT_SHOT_PREVIEW") == "0": # comparison shot: PotatoEaterGI preview off
+		for n in get_parent().find_children("*", "PotatoEaterGI", true, false):
 			n.editor_preview = false
 	print("EDITOR_SHOT: waiting ", frames_left, " frames")
 

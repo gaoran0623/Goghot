@@ -61,7 +61,7 @@ dusk_fog 的誤差主要來自 Godot 體積霧本身和 Cycles 的亮度差異�
 
 這樣就完成了，不需要加節點或設定 Compositor。勾選後，該 view 的 SDFGI 和 VoxelGI 會自動停用，由 Goghot 接手。
 
-也可以改用 `GoghotGI` 節點，可以調整更多參數：追蹤器檔位、除錯視圖、直方圖自動曝光等等。詳見 [`goghot/README.md`](goghot/README.md)。
+也可以改用 `PotatoEaterGI` 節點（名字取自梵谷的《吃馬鈴薯的人》），可以調整更多參數：追蹤器檔位、除錯視圖、直方圖自動曝光等等。詳見 [`goghot/README.md`](goghot/README.md)。
 
 支援的內容：MeshInstance3D（靜態、alpha 測試、蒙皮、blend shape）、MultiMeshInstance3D、CSG、GridMap；BaseMaterial3D 的顏色、貼圖、自發光、alpha scissor 和混合（玻璃）；DirectionalLight3D、OmniLight3D、SpotLight3D、AreaLight3D；Panorama 和 Procedural 天空；物理燈光單位。
 

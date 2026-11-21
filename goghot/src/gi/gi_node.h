@@ -11,7 +11,7 @@ namespace goghot {
 
 class GoghotHistogramExposure;
 
-// POST_TRANSPARENT helper of GoghotGI: debug views drawn over the HDR color.
+// POST_TRANSPARENT helper of PotatoEaterGI: debug views drawn over the HDR color.
 class GoghotGIDebug : public godot::CompositorEffect {
 	GDCLASS(GoghotGIDebug, godot::CompositorEffect);
 
@@ -37,8 +37,8 @@ public:
 //   - collects the scene for the world tracer (GoghotGIScene) and derives the sky radiance used for
 //     rays that miss from the active Environment;
 //   - quality presets set the GI parameters (still editable on the `effect` afterwards).
-class GoghotGI : public GoghotGIScene {
-	GDCLASS(GoghotGI, GoghotGIScene);
+class PotatoEaterGI : public GoghotGIScene {
+	GDCLASS(PotatoEaterGI, GoghotGIScene);
 
 public:
 	enum Quality {
@@ -120,7 +120,7 @@ public:
 	bool get_deformed_blas_cache() const { return gi->get_deformed_blas_cache(); }
 	bool get_print_stats() const { return print_stats; }
 
-	GoghotGI();
+	PotatoEaterGI();
 };
 
 } // namespace goghot

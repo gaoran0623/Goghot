@@ -1,4 +1,4 @@
-"""Editor preview check: opens addons/goghot_editor_shot/shot.tscn (the demo scene with GoghotGI.editor_preview
+"""Editor preview check: opens addons/goghot_editor_shot/shot.tscn (the demo scene with PotatoEaterGI.editor_preview
 on, plus a @tool node) in the Godot editor; the node waits, saves the editor's 3D viewport to a PNG and quits.
 
     python goghot/testbench/tools/editor_shot.py --godot <editor binary> --out shot.png [--frames 600]
@@ -21,7 +21,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--frames", type=int, default=600)
     ap.add_argument("--timeout", type=float, default=600)
-    ap.add_argument("--no-preview", action="store_true", help="comparison shot with GoghotGI.editor_preview off")
+    ap.add_argument("--no-preview", action="store_true", help="comparison shot with PotatoEaterGI.editor_preview off")
     args = ap.parse_args()
     godot = str(Path(args.godot).resolve())
     out = Path(args.out).resolve()

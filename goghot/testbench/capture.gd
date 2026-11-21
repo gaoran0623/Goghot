@@ -4,7 +4,7 @@
 #   godot --path goghot/testbench --rendering-driver vulkan --resolution 960x540 \
 #         --script res://capture.gd -- <scene.json> <out_dir>
 #         [gi_mode] [exposure]
-# gi_mode: baseline (flat ambient, default) | inject_identity | inject_red (engine patch 1 checks) | screen_probe (phase 2) | rt (phase 3) | node (phase 6: GoghotGI node)
+# gi_mode: baseline (flat ambient, default) | inject_identity | inject_red (engine patch 1 checks) | screen_probe (phase 2) | rt (phase 3) | node (phase 6: PotatoEaterGI node)
 #          | godot_ssil (SSIL + SSAO) | godot_sdfgi (SDFGI) | godot_voxelgi (VoxelGI baked at load; dynamic objects not baked)
 #          native Godot GI, default settings, for comparison
 # exposure: fixed (default, exposure 1, comparable to Cycles) | auto (histogram auto exposure, GDScript proto) | auto_cpp (GDExtension)
@@ -310,8 +310,8 @@ func _build(root: Node3D) -> void:
 			scene_node.gi = gi_effect
 			root.add_child(scene_node)
 	elif gi_mode == "node":
-		# Phase 6: one GoghotGI node does all the wiring (compositor, scene collection, sky).
-		var node: Node = ClassDB.instantiate("GoghotGI")
+		# Phase 6: one PotatoEaterGI node does all the wiring (compositor, scene collection, sky).
+		var node: Node = ClassDB.instantiate("PotatoEaterGI")
 		var node_props := node.get_property_list().map(func(p): return p.name)
 		for k in gi_params: # node properties (quality, tracer, ...), else properties of its GoghotScreenProbeGI
 			if k in node_props:
@@ -563,13 +563,13 @@ func _initialize() -> void:
 
 # Soak test: loops the scene's camera path and animation for soak_seconds; every ~10 s logs video
 # memory (RenderingServer total / texture / buffer bytes) and GPU time. Every 60 s it switches the
-# GoghotGI quality preset (Low <-> High, reallocating GI resources) when a GoghotGI node is present.
+# PotatoEaterGI quality preset (Low <-> High, reallocating GI resources) when a PotatoEaterGI node is present.
 func _soak(out_dir: String) -> void:
 	var vp_rid := get_root().get_viewport_rid()
 	RenderingServer.viewport_set_measure_render_time(vp_rid, true)
 	var n := _total_frames()
 	var gi_node: Node = null
-	for c in get_root().find_children("*", "GoghotGI", true, false):
+	for c in get_root().find_children("*", "PotatoEaterGI", true, false):
 		gi_node = c
 	var t0 := Time.get_ticks_msec()
 	var samples := []

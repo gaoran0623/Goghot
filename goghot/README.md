@@ -5,7 +5,7 @@ Goghot real-time GI. Engine-side changes stay minimal (see `../CLAUDE.md`); ever
 ## Using it
 
 Build the engine (with the Goghot patches) and the extension (below), copy `testbench/addons/goghot/`
-into your project, then **add one `GoghotGI` node to the scene**. That is all:
+into your project, then **add one `PotatoEaterGI` node to the scene**. That is all:
 
 - it adds the GI effects to the Compositor of the scene's `WorldEnvironment` (creating the Compositor
   if needed; falls back to the current `Camera3D` without a WorldEnvironment) and removes them again
@@ -19,7 +19,7 @@ into your project, then **add one `GoghotGI` node to the scene**. That is all:
 - light units follow the project: physical light units (lux / lumens, color temperature, emission and
   background intensity, camera exposure normalization) work like the default units.
 
-| `GoghotGI` property | |
+| `PotatoEaterGI` property | |
 |---|---|
 | `quality` | Low (screen only, 32 px probes, no world reflections / fog GI), Medium (32 px probes), **High** (default, 16 px probes), Ultra (finer voxels / fog) |
 | `tracer` | Auto (hardware RT if supported, else voxels), A hardware RT, B voxels, C screen only |

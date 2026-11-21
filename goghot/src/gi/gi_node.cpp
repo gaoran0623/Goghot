@@ -52,9 +52,9 @@ void GoghotGIDebug::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "mode", PROPERTY_HINT_ENUM, "Off,GI,Reflections,Probes,Voxels"), "set_mode", "get_mode");
 }
 
-// ---------------------------------------------------------------------------- GoghotGI
+// ---------------------------------------------------------------------------- PotatoEaterGI
 
-GoghotGI::GoghotGI() {
+PotatoEaterGI::PotatoEaterGI() {
 	Ref<GoghotScreenProbeGI> effect;
 	effect.instantiate();
 	set_gi(effect);
@@ -64,7 +64,7 @@ GoghotGI::GoghotGI() {
 	debug->set_gi(effect);
 }
 
-void GoghotGI::_apply_quality() {
+void PotatoEaterGI::_apply_quality() {
 	if (gi.is_null() || applied_quality == quality) {
 		return;
 	}
@@ -108,7 +108,7 @@ void GoghotGI::_apply_quality() {
 	}
 }
 
-void GoghotGI::_sync_effects() {
+void PotatoEaterGI::_sync_effects() {
 	if (attached.is_null()) {
 		return;
 	}
@@ -133,7 +133,7 @@ void GoghotGI::_sync_effects() {
 	attached->set_compositor_effects(out);
 }
 
-void GoghotGI::_attach() {
+void PotatoEaterGI::_attach() {
 	if (environment_mode) {
 		return;
 	}
@@ -176,7 +176,7 @@ void GoghotGI::_attach() {
 	_sync_effects();
 }
 
-void GoghotGI::_detach() {
+void PotatoEaterGI::_detach() {
 	if (attached.is_null()) {
 		return;
 	}
@@ -238,7 +238,7 @@ PackedColorArray sh_project(int p_w, int p_h, F p_radiance) {
 // Panorama and Procedural skies, their L2 SH in r_sh (else r_sh is emptied: uniform sky).
 // Units (as Godot draws them): sky / background * bg_energy (* bg_intensity with physical units) *
 // camera exposure normalization; an ambient light color is used as is (Godot applies it unscaled).
-Color GoghotGI::_sky_radiance(const Ref<Environment> &p_env, PackedColorArray &r_sh) const {
+Color PotatoEaterGI::_sky_radiance(const Ref<Environment> &p_env, PackedColorArray &r_sh) const {
 	r_sh.clear();
 	if (p_env.is_null()) {
 		return Color(0, 0, 0);
@@ -327,13 +327,13 @@ Color GoghotGI::_sky_radiance(const Ref<Environment> &p_env, PackedColorArray &r
 	}
 }
 
-void GoghotGI::_process(double p_delta) {
+void PotatoEaterGI::_process(double p_delta) {
 	const uint64_t proc_t0 = Time::get_singleton()->get_ticks_usec();
 	_process_gi(p_delta);
 	process_ms = double(Time::get_singleton()->get_ticks_usec() - proc_t0) / 1000.0;
 }
 
-Ref<Environment> GoghotGI::_view_environment() const {
+Ref<Environment> PotatoEaterGI::_view_environment() const {
 	Ref<Environment> env;
 	if (Viewport *vp = get_viewport()) {
 		if (Camera3D *cam = vp->get_camera_3d()) {
@@ -346,7 +346,7 @@ Ref<Environment> GoghotGI::_view_environment() const {
 	return env;
 }
 
-void GoghotGI::_register_effects(bool p_register) {
+void PotatoEaterGI::_register_effects(bool p_register) {
 	if (p_register == effects_registered || gi.is_null()) {
 		return;
 	}
@@ -359,7 +359,7 @@ void GoghotGI::_register_effects(bool p_register) {
 	effects_registered = p_register;
 }
 
-void GoghotGI::set_environment_mode(bool p_enable) {
+void PotatoEaterGI::set_environment_mode(bool p_enable) {
 	environment_mode = p_enable;
 	if (gi.is_valid()) {
 		gi->set_environment_effect(p_enable);
@@ -369,7 +369,7 @@ void GoghotGI::set_environment_mode(bool p_enable) {
 	}
 }
 
-void GoghotGI::_process_gi(double p_delta) {
+void PotatoEaterGI::_process_gi(double p_delta) {
 	if (environment_mode) {
 		const uint64_t env_t0 = Time::get_singleton()->get_ticks_usec();
 		const Ref<Environment> env = _view_environment();
@@ -393,13 +393,13 @@ void GoghotGI::_process_gi(double p_delta) {
 			const uint64_t now = Time::get_singleton()->get_ticks_usec();
 			if (now >= stats_next_usec) {
 				stats_next_usec = now + 2000000;
-				UtilityFunctions::print(vformat("GoghotGI (environment): process %.2f ms, before collect %.2f ms, collect %.2f ms", double(now - env_t0) / 1000.0, double(c0 - env_t0) / 1000.0, double(now - c0) / 1000.0));
+				UtilityFunctions::print(vformat("PotatoEaterGI (environment): process %.2f ms, before collect %.2f ms, collect %.2f ms", double(now - env_t0) / 1000.0, double(c0 - env_t0) / 1000.0, double(now - c0) / 1000.0));
 			}
 		}
 		return;
 	}
 	{
-		// A GoghotGI node in the scene sleeps where the environment enables Goghot GI (that one renders it).
+		// A PotatoEaterGI node in the scene sleeps where the environment enables Goghot GI (that one renders it).
 		const Ref<Environment> env = _view_environment();
 		if (env.is_valid() && env->is_goghot_gi_enabled()) {
 			return;
@@ -445,14 +445,14 @@ void GoghotGI::_process_gi(double p_delta) {
 			stats_next_usec = now + 2000000;
 			const Dictionary w = gi->get_stats();
 			const Dictionary c = get_collect_stats();
-			UtilityFunctions::print(vformat("GoghotGI: node %.2f ms (nodes %.2f), render callback %.2f ms (rows %.2f, tlas %.2f, upload %.2f; fast %d / full %d) | tier %s, %d secondary viewport callbacks | collect %.2f ms (%d nodes + %d fast, %d new meshes, cache %d, %d culled) | tracer update %.2f ms, %d rebuilds (last %.1f ms: +%d -%d meshes, %d new BLAS%s) | %d instances, %d meshes, %d surfaces, %d tris | %d deformed (%d tris), %d tris rebuilt this frame",
+			UtilityFunctions::print(vformat("PotatoEaterGI: node %.2f ms (nodes %.2f), render callback %.2f ms (rows %.2f, tlas %.2f, upload %.2f; fast %d / full %d) | tier %s, %d secondary viewport callbacks | collect %.2f ms (%d nodes + %d fast, %d new meshes, cache %d, %d culled) | tracer update %.2f ms, %d rebuilds (last %.1f ms: +%d -%d meshes, %d new BLAS%s) | %d instances, %d meshes, %d surfaces, %d tris | %d deformed (%d tris), %d tris rebuilt this frame",
 					process_ms, c["nodes_ms"], w["render_cpu_ms"], w["rows_ms"], w["tlas_ms"], w["upload_ms"], w["rows_fast"], w["rows_full"], w["tier"], w["secondary_viewports"], c["collect_ms"], c["nodes_visited"], c["fast_reads"], c["new_meshes"], c["mesh_cache"], c["culled"], w["update_ms"], w["rebuilds"], w["rebuild_ms"], w["last_rebuild_added"], w["last_rebuild_removed"], w["last_rebuild_new_blas"], bool(w["last_rebuild_deformed_changed"]) ? ", deformed set changed" : "",
 					w["instances"], w["meshes"], w["surfaces"], w["triangles"], w["deformed"], w["deformed_triangles"], w["deformed_triangles_built"]));
 		}
 	}
 }
 
-void GoghotGI::_validate_property(PropertyInfo &p_property) const {
+void PotatoEaterGI::_validate_property(PropertyInfo &p_property) const {
 	// The node owns its effect (created in the constructor, reachable through get_effect()): it must
 	// not be stored in the scene or shown as an editable default of the inherited `gi` property.
 	if (p_property.name == StringName("gi")) {
@@ -460,7 +460,7 @@ void GoghotGI::_validate_property(PropertyInfo &p_property) const {
 	}
 }
 
-void GoghotGI::_notification(int p_what) {
+void PotatoEaterGI::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_READY:
 			set_process(true);
@@ -472,58 +472,58 @@ void GoghotGI::_notification(int p_what) {
 	}
 }
 
-void GoghotGI::set_enabled(bool p_enabled) {
+void PotatoEaterGI::set_enabled(bool p_enabled) {
 	enabled = p_enabled;
 	_sync_effects();
 }
 
-void GoghotGI::set_quality(int p_quality) {
+void PotatoEaterGI::set_quality(int p_quality) {
 	quality = CLAMP(p_quality, 0, 3);
 	_apply_quality();
 }
 
-void GoghotGI::set_tracer(int p_tracer) {
+void PotatoEaterGI::set_tracer(int p_tracer) {
 	tracer = CLAMP(p_tracer, 0, 3);
 	applied_quality = -1; // presets carry the tracer
 	_apply_quality();
 }
 
-void GoghotGI::set_auto_exposure(bool p_enable) {
+void PotatoEaterGI::set_auto_exposure(bool p_enable) {
 	auto_exposure = p_enable;
 	_sync_effects();
 }
 
-void GoghotGI::set_debug_view(int p_view) {
+void PotatoEaterGI::set_debug_view(int p_view) {
 	debug_view = CLAMP(p_view, 0, 4);
 	debug->set_mode(debug_view);
 	_sync_effects();
 }
 
-void GoghotGI::_bind_methods() {
-	ClassDB::bind_method(D_METHOD("set_enabled", "enabled"), &GoghotGI::set_enabled);
-	ClassDB::bind_method(D_METHOD("is_enabled"), &GoghotGI::is_enabled);
-	ClassDB::bind_method(D_METHOD("set_quality", "quality"), &GoghotGI::set_quality);
-	ClassDB::bind_method(D_METHOD("get_quality"), &GoghotGI::get_quality);
-	ClassDB::bind_method(D_METHOD("set_tracer", "tracer"), &GoghotGI::set_tracer);
-	ClassDB::bind_method(D_METHOD("get_tracer"), &GoghotGI::get_tracer);
-	ClassDB::bind_method(D_METHOD("set_auto_exposure", "enable"), &GoghotGI::set_auto_exposure);
-	ClassDB::bind_method(D_METHOD("get_auto_exposure"), &GoghotGI::get_auto_exposure);
-	ClassDB::bind_method(D_METHOD("set_debug_view", "view"), &GoghotGI::set_debug_view);
-	ClassDB::bind_method(D_METHOD("get_debug_view"), &GoghotGI::get_debug_view);
-	ClassDB::bind_method(D_METHOD("set_sky_from_environment", "enable"), &GoghotGI::set_sky_from_environment);
-	ClassDB::bind_method(D_METHOD("get_sky_from_environment"), &GoghotGI::get_sky_from_environment);
-	ClassDB::bind_method(D_METHOD("get_effect"), &GoghotGI::get_effect);
+void PotatoEaterGI::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("set_enabled", "enabled"), &PotatoEaterGI::set_enabled);
+	ClassDB::bind_method(D_METHOD("is_enabled"), &PotatoEaterGI::is_enabled);
+	ClassDB::bind_method(D_METHOD("set_quality", "quality"), &PotatoEaterGI::set_quality);
+	ClassDB::bind_method(D_METHOD("get_quality"), &PotatoEaterGI::get_quality);
+	ClassDB::bind_method(D_METHOD("set_tracer", "tracer"), &PotatoEaterGI::set_tracer);
+	ClassDB::bind_method(D_METHOD("get_tracer"), &PotatoEaterGI::get_tracer);
+	ClassDB::bind_method(D_METHOD("set_auto_exposure", "enable"), &PotatoEaterGI::set_auto_exposure);
+	ClassDB::bind_method(D_METHOD("get_auto_exposure"), &PotatoEaterGI::get_auto_exposure);
+	ClassDB::bind_method(D_METHOD("set_debug_view", "view"), &PotatoEaterGI::set_debug_view);
+	ClassDB::bind_method(D_METHOD("get_debug_view"), &PotatoEaterGI::get_debug_view);
+	ClassDB::bind_method(D_METHOD("set_sky_from_environment", "enable"), &PotatoEaterGI::set_sky_from_environment);
+	ClassDB::bind_method(D_METHOD("get_sky_from_environment"), &PotatoEaterGI::get_sky_from_environment);
+	ClassDB::bind_method(D_METHOD("get_effect"), &PotatoEaterGI::get_effect);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enabled"), "set_enabled", "is_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "quality", PROPERTY_HINT_ENUM, "Low,Medium,High,Ultra"), "set_quality", "get_quality");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "tracer", PROPERTY_HINT_ENUM, "Auto,A Hardware RT,B Voxels,C Screen Only"), "set_tracer", "get_tracer");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "auto_exposure"), "set_auto_exposure", "get_auto_exposure");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "debug_view", PROPERTY_HINT_ENUM, "Off,GI,Reflections,Probes,Voxels"), "set_debug_view", "get_debug_view");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "sky_from_environment"), "set_sky_from_environment", "get_sky_from_environment");
-	ClassDB::bind_method(D_METHOD("set_print_stats", "enable"), &GoghotGI::set_print_stats);
-	ClassDB::bind_method(D_METHOD("get_print_stats"), &GoghotGI::get_print_stats);
+	ClassDB::bind_method(D_METHOD("set_print_stats", "enable"), &PotatoEaterGI::set_print_stats);
+	ClassDB::bind_method(D_METHOD("get_print_stats"), &PotatoEaterGI::get_print_stats);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "print_stats"), "set_print_stats", "get_print_stats");
-	ClassDB::bind_method(D_METHOD("set_deformed_blas_cache", "enable"), &GoghotGI::set_deformed_blas_cache);
-	ClassDB::bind_method(D_METHOD("get_deformed_blas_cache"), &GoghotGI::get_deformed_blas_cache);
+	ClassDB::bind_method(D_METHOD("set_deformed_blas_cache", "enable"), &PotatoEaterGI::set_deformed_blas_cache);
+	ClassDB::bind_method(D_METHOD("get_deformed_blas_cache"), &PotatoEaterGI::get_deformed_blas_cache);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "deformed_blas_cache"), "set_deformed_blas_cache", "get_deformed_blas_cache");
 }
 

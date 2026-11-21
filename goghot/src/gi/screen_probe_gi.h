@@ -234,7 +234,7 @@ public:
 	godot::Dictionary get_stats() const;
 	double render_cpu_ms = 0.0; // CPU time of the last render callback (render thread)
 	// Registered with RenderingServer.goghot_gi_set_effects (engine patch 7) by the environment Goghot GI.
-	// Effects that are not (a GoghotGI node's, in a compositor) skip views whose environment enables Goghot
+	// Effects that are not (a PotatoEaterGI node's, in a compositor) skip views whose environment enables Goghot
 	// GI: that one renders them.
 	bool environment_effect = false;
 	// Phase timings of the last callback (ms): before update_scene, update_scene, recording the passes.

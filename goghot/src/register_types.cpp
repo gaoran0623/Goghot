@@ -26,7 +26,7 @@ static void initialize_goghot(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(goghot::GoghotGIColorCapture);
 	GDREGISTER_CLASS(goghot::GoghotGIScene);
 	GDREGISTER_CLASS(goghot::GoghotGIDebug);
-	GDREGISTER_CLASS(goghot::GoghotGI);
+	GDREGISTER_CLASS(goghot::PotatoEaterGI);
 	GDREGISTER_INTERNAL_CLASS(goghot::GoghotGIServer);
 	gi_server = memnew(goghot::GoghotGIServer);
 	// The RenderingServer does not exist yet at this level: connected on the first main loop iteration.

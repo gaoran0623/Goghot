@@ -17,7 +17,7 @@ void GoghotGIServer::tick() {
 		return;
 	}
 	Node *root = Engine::get_singleton()->is_editor_hint() ? tree->get_edited_scene_root() : tree->get_root();
-	GoghotGI *node = node_id.is_valid() ? Object::cast_to<GoghotGI>(ObjectDB::get_instance(uint64_t(node_id))) : nullptr;
+	PotatoEaterGI *node = node_id.is_valid() ? Object::cast_to<PotatoEaterGI>(ObjectDB::get_instance(uint64_t(node_id))) : nullptr;
 	if (root == nullptr) {
 		return;
 	}
@@ -27,8 +27,8 @@ void GoghotGIServer::tick() {
 	if (node != nullptr) {
 		node->queue_free(); // root changed (another edited scene): follow it
 	}
-	node = memnew(GoghotGI);
-	node->set_name("GoghotGIEnvironment");
+	node = memnew(PotatoEaterGI);
+	node->set_name("PotatoEaterGIEnvironment");
 	node->set_environment_mode(true);
 	root->call_deferred("add_child", node, false, Node::INTERNAL_MODE_BACK);
 	node_id = ObjectID(node->get_instance_id());

@@ -61,7 +61,7 @@ Most of the dusk_fog error comes from a brightness difference between Godot's vo
 
 That is all: no node, no Compositor setup. Views with Goghot GI enabled turn their SDFGI and VoxelGI off and Goghot takes over.
 
-Alternatively, use the `GoghotGI` node for more control: tracer tier, debug views, histogram auto exposure and more. See [`goghot/README.md`](goghot/README.md).
+Alternatively, use the `PotatoEaterGI` node (named after Van Gogh's *The Potato Eaters*) for more control: tracer tier, debug views, histogram auto exposure and more. See [`goghot/README.md`](goghot/README.md).
 
 Supported content: MeshInstance3D (static, alpha-tested, skinned, blend shapes), MultiMeshInstance3D, CSG, GridMap; BaseMaterial3D colors, textures, emission, alpha scissor and blending (glass); DirectionalLight3D, OmniLight3D, SpotLight3D, AreaLight3D; Panorama and Procedural skies; physical light units.
 

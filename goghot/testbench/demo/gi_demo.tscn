@@ -62,5 +62,5 @@ surface_material_override/0 = SubResource("glow")
 transform = Transform3D(1, 0, 0, 0, 0.94, 0.34, 0, -0.34, 0.94, 0.5, 2.2, 5.5)
 current = true
 
-[node name="GoghotGI" type="GoghotGI" parent="."]
+[node name="PotatoEaterGI" type="PotatoEaterGI" parent="."]
 editor_preview = true
