@@ -86,12 +86,14 @@ PackedByteArray GoghotHistogramExposure::_push_constants(const Vector2i &p_size,
 		int32_t size[2];
 		float min_log2, max_log2, low_pct, high_pct, key, comp_ev, min_ev, max_ev;
 		float speed_up, speed_down, dt, center_weight, center_sigma, snap;
-		int32_t stride, pad0, pad1, pad2;
+		int32_t stride;
+		float adaptation;
+		int32_t pad1, pad2;
 	} pc = {
 		{ p_size.x, p_size.y },
 		MIN_LOG2, MAX_LOG2, low_percentile, high_percentile, key, compensation_ev, min_ev, max_ev,
 		speed_up, speed_down, p_dt, center_weight, center_sigma, snap ? 1.0f : 0.0f,
-		METER_STRIDE, 0, 0, 0
+		METER_STRIDE, adaptation, 0, 0
 	};
 	static_assert(sizeof(pc) == 80, "push constant layout");
 	PackedByteArray bytes;
@@ -212,6 +214,7 @@ void GoghotHistogramExposure::_bind_methods() {
 	GOGHOT_BIND(Variant::FLOAT, high_percentile, PROPERTY_HINT_RANGE, "0,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, key, PROPERTY_HINT_RANGE, "0.01,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, compensation_ev, PROPERTY_HINT_RANGE, "-8,8,0.1,suffix:EV")
+	GOGHOT_BIND(Variant::FLOAT, adaptation, PROPERTY_HINT_RANGE, "0,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, min_ev, PROPERTY_HINT_RANGE, "-24,16,0.1,suffix:EV")
 	GOGHOT_BIND(Variant::FLOAT, max_ev, PROPERTY_HINT_RANGE, "-16,16,0.1,suffix:EV")
 	GOGHOT_BIND(Variant::FLOAT, speed_up, PROPERTY_HINT_RANGE, "0,20,0.1,suffix:1/s")

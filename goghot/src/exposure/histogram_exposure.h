@@ -28,6 +28,8 @@ private:
 	float high_percentile = 0.95f;
 	float key = 0.18f;
 	float compensation_ev = 0.0f;
+	// 1 = full adaptation; 0.75 = a scene 8 stops darker than daylight ends up 2 stops darker on screen.
+	float adaptation = 1.0f;
 	float min_ev = -20.0f; // physical light units: torch-lit interiors need ~14 stops below daylight
 	float max_ev = 12.0f;
 	float speed_up = 1.5f;
@@ -71,6 +73,7 @@ public:
 	GOGHOT_PROP(float, high_percentile)
 	GOGHOT_PROP(float, key)
 	GOGHOT_PROP(float, compensation_ev)
+	GOGHOT_PROP(float, adaptation)
 	GOGHOT_PROP(float, min_ev)
 	GOGHOT_PROP(float, max_ev)
 	GOGHOT_PROP(float, speed_up)

@@ -22,6 +22,7 @@ const MAX_LOG2 := 8.0
 @export var key := 0.18
 ## Exposure compensation in EV (+ = brighter).
 @export var compensation_ev := 0.0
+@export_range(0.0, 1.0, 0.01) var adaptation := 1.0
 @export var min_ev := -20.0
 @export var max_ev := 12.0
 ## Adaptation speed in 1/s; brightening (scene got darker) is slower, like eyes.
@@ -65,7 +66,7 @@ layout(push_constant, std430) uniform Params {
 	float center_sigma;
 	float snap;
 	int stride;
-	int pad0;
+	float adaptation;
 	int pad1;
 	int pad2;
 } params;
@@ -125,7 +126,9 @@ void main() {
 	}
 	float avg_log2 = sum_log / sum_w;
 	// EV here = -log2(scale); scale = key / avg luminance * 2^comp
-	float target_ev = clamp(avg_log2 - log2(params.key) - params.comp_ev, params.min_ev, params.max_ev);
+	// adaptation < 1: only part of the way to full adaptation, measured from EV 0 (the camera's own exposure;
+	// with physical light units that is daylight), so dark interiors stay darker than bright exteriors.
+	float target_ev = clamp((avg_log2 - log2(params.key)) * params.adaptation - params.comp_ev, params.min_ev, params.max_ev);
 	if (initialized < 0.5 || params.snap > 0.5) {
 		ev = target_ev;
 		initialized = 1.0;
@@ -196,7 +199,9 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 	var pc := PackedInt32Array([size.x, size.y]).to_byte_array()
 	pc.append_array(PackedFloat32Array([MIN_LOG2, MAX_LOG2, low_percentile, high_percentile, key, compensation_ev,
 			min_ev, max_ev, speed_up, speed_down, dt, center_weight, center_sigma, 1.0 if snap else 0.0]).to_byte_array())
-	pc.append_array(PackedInt32Array([METER_STRIDE, 0, 0, 0]).to_byte_array())
+	pc.append_array(PackedInt32Array([METER_STRIDE]).to_byte_array())
+	pc.append_array(PackedFloat32Array([adaptation]).to_byte_array())
+	pc.append_array(PackedInt32Array([0, 0]).to_byte_array())
 	snap = false
 
 	var u_hist := _uniform(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 1, _hist_buf)

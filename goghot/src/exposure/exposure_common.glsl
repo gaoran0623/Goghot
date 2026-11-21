@@ -18,7 +18,7 @@ layout(push_constant, std430) uniform Params {
 	float center_sigma;
 	float snap;
 	int stride;
-	int pad0;
+	float adaptation;
 	int pad1;
 	int pad2;
 } params;

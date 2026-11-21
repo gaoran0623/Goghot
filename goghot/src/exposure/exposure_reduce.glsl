@@ -26,7 +26,9 @@ void main() {
 	}
 	float avg_log2 = sum_log / sum_w;
 	// EV here = -log2(scale); scale = key / avg luminance * 2^comp
-	float target_ev = clamp(avg_log2 - log2(params.key) - params.comp_ev, params.min_ev, params.max_ev);
+	// adaptation < 1: only part of the way to full adaptation, measured from EV 0 (the camera's own exposure;
+	// with physical light units that is daylight), so dark interiors stay darker than bright exteriors.
+	float target_ev = clamp((avg_log2 - log2(params.key)) * params.adaptation - params.comp_ev, params.min_ev, params.max_ev);
 	if (initialized < 0.5 || params.snap > 0.5) {
 		ev = target_ev;
 		initialized = 1.0;
