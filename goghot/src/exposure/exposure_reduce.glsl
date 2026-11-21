@@ -18,7 +18,13 @@ void main() {
 		acc += c;
 		hist[i] = 0u; // clear for next frame
 	}
-	float avg_log2 = sum_w > 0.0 ? sum_log / sum_w : log2(params.key);
+	if (sum_w <= 0.0) {
+		// Nothing metered (everything darker than the histogram range): keep the current exposure
+		// instead of jumping to EV 0, which turned a dark view black.
+		if (initialized < 0.5) { ev = 0.0; initialized = 1.0; }
+		return;
+	}
+	float avg_log2 = sum_log / sum_w;
 	// EV here = -log2(scale); scale = key / avg luminance * 2^comp
 	float target_ev = clamp(avg_log2 - log2(params.key) - params.comp_ev, params.min_ev, params.max_ev);
 	if (initialized < 0.5 || params.snap > 0.5) {

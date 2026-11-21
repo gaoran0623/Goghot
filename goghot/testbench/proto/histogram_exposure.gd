@@ -12,8 +12,8 @@
 extends CompositorEffect
 
 const BINS := 128
-const MIN_LOG2 := -14.0
-const MAX_LOG2 := 6.0
+const MIN_LOG2 := -24.0
+const MAX_LOG2 := 8.0
 
 ## Percentile window over the (weighted) histogram. Pixels outside it are ignored.
 @export_range(0.0, 1.0) var low_percentile := 0.6
@@ -22,7 +22,7 @@ const MAX_LOG2 := 6.0
 @export var key := 0.18
 ## Exposure compensation in EV (+ = brighter).
 @export var compensation_ev := 0.0
-@export var min_ev := -12.0
+@export var min_ev := -20.0
 @export var max_ev := 12.0
 ## Adaptation speed in 1/s; brightening (scene got darker) is slower, like eyes.
 @export var speed_up := 1.5
@@ -119,7 +119,11 @@ void main() {
 		acc += c;
 		hist[i] = 0u; // clear for next frame
 	}
-	float avg_log2 = sum_w > 0.0 ? sum_log / sum_w : log2(params.key);
+	if (sum_w <= 0.0) {
+		if (initialized < 0.5) { ev = 0.0; initialized = 1.0; }
+		return;
+	}
+	float avg_log2 = sum_log / sum_w;
 	// EV here = -log2(scale); scale = key / avg luminance * 2^comp
 	float target_ev = clamp(avg_log2 - log2(params.key) - params.comp_ev, params.min_ev, params.max_ev);
 	if (initialized < 0.5 || params.snap > 0.5) {

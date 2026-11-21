@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include <godot_cpp/classes/compositor_effect.hpp>
 #include <godot_cpp/classes/render_data.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
@@ -17,8 +19,8 @@ class GoghotHistogramExposure : public godot::CompositorEffect {
 
 public:
 	static constexpr int BINS = 128;
-	static constexpr float MIN_LOG2 = -14.0f;
-	static constexpr float MAX_LOG2 = 6.0f;
+	static constexpr float MIN_LOG2 = -24.0f; // physical light units: dark interiors sit far below 2^-14 before exposure
+	static constexpr float MAX_LOG2 = 8.0f;
 	static constexpr int METER_STRIDE = 4;
 
 private:
@@ -26,7 +28,7 @@ private:
 	float high_percentile = 0.95f;
 	float key = 0.18f;
 	float compensation_ev = 0.0f;
-	float min_ev = -12.0f;
+	float min_ev = -20.0f; // physical light units: torch-lit interiors need ~14 stops below daylight
 	float max_ev = 12.0f;
 	float speed_up = 1.5f;
 	float speed_down = 3.0f;
@@ -42,6 +44,14 @@ private:
 	godot::RID state_buffer;
 	uint64_t last_usec = 0;
 	bool ready = false;
+	// Meter before transparent objects (Label3D, particles, glass) are drawn, apply after them
+	// (engine patch: CompositorEffect.extra_callback_types). Without the patch: meter and apply after them.
+	bool meter_pre_transparent = false;
+	// Read-only readout of the adapted EV (async GPU readback every few frames; for debugging and tests).
+	std::atomic<float> current_ev{ 0.0f };
+	std::atomic<bool> readback_pending{ false };
+	uint32_t frame_counter = 0;
+	void _on_state_read(const godot::PackedByteArray &p_data);
 
 	void _create_resources();
 	void _free_resources();
@@ -70,6 +80,8 @@ public:
 	GOGHOT_PROP(float, fixed_dt)
 	GOGHOT_PROP(bool, snap)
 #undef GOGHOT_PROP
+
+	float get_current_ev() const { return current_ev.load(); }
 
 	GoghotHistogramExposure();
 	~GoghotHistogramExposure();

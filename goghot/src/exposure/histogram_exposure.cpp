@@ -9,6 +9,7 @@
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/uniform_set_cache_rd.hpp>
 #include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include "exposure/exposure_apply.glsl.gen.h"
@@ -100,7 +101,12 @@ PackedByteArray GoghotHistogramExposure::_push_constants(const Vector2i &p_size,
 }
 
 void GoghotHistogramExposure::_render_callback(int32_t p_effect_callback_type, RenderData *p_render_data) {
-	if (p_effect_callback_type != EFFECT_CALLBACK_TYPE_POST_TRANSPARENT || !ready || p_render_data == nullptr) {
+	if (p_effect_callback_type == EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT) {
+		meter_pre_transparent = true; // the engine calls us there (extra_callback_types): meter before transparent objects
+	}
+	const bool meter_pass = p_effect_callback_type == (meter_pre_transparent ? EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT : EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
+	const bool apply_pass = p_effect_callback_type == EFFECT_CALLBACK_TYPE_POST_TRANSPARENT;
+	if ((!meter_pass && !apply_pass) || !ready || p_render_data == nullptr) {
 		return;
 	}
 	RenderSceneBuffersRD *rb = Object::cast_to<RenderSceneBuffersRD>(p_render_data->get_render_scene_buffers().ptr());
@@ -108,15 +114,19 @@ void GoghotHistogramExposure::_render_callback(int32_t p_effect_callback_type, R
 		return;
 	}
 	const Vector2i size = rb->get_internal_size();
-	const uint64_t now = Time::get_singleton()->get_ticks_usec();
 	float dt = fixed_dt;
-	if (dt <= 0.0f) {
-		dt = last_usec > 0 ? CLAMP(float(now - last_usec) / 1e6f, 0.0f, 0.25f) : 0.0f;
+	if (meter_pass) {
+		const uint64_t now = Time::get_singleton()->get_ticks_usec();
+		if (dt <= 0.0f) {
+			dt = last_usec > 0 ? CLAMP(float(now - last_usec) / 1e6f, 0.0f, 0.25f) : 0.0f;
+		}
+		last_usec = now;
 	}
-	last_usec = now;
 
 	PackedByteArray pc = _push_constants(size, dt);
-	snap = false;
+	if (meter_pass) {
+		snap = false;
+	}
 
 	Ref<RDUniform> u_hist = make_uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 1, hist_buffer);
 	Ref<RDUniform> u_state = make_uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 2, state_buffer);
@@ -131,30 +141,47 @@ void GoghotHistogramExposure::_render_callback(int32_t p_effect_callback_type, R
 	};
 
 	const Vector2i msize = (size + Vector2i(METER_STRIDE - 1, METER_STRIDE - 1)) / METER_STRIDE;
-	rd->capture_timestamp("goghot_exposure_begin");
+	rd->capture_timestamp(meter_pass ? "goghot_exposure_meter" : "goghot_exposure_apply");
 	const int64_t cl = rd->compute_list_begin();
 
-	// Meter view 0 only; apply the same exposure to all views.
-	rd->compute_list_bind_compute_pipeline(cl, pipelines[PASS_HIST]);
-	rd->compute_list_bind_uniform_set(cl, uset(PASS_HIST, rb->get_color_layer(0)), 0);
-	rd->compute_list_set_push_constant(cl, pc, pc.size());
-	rd->compute_list_dispatch(cl, (msize.x + 15) / 16, (msize.y + 15) / 16, 1);
-	rd->compute_list_add_barrier(cl);
+	if (meter_pass) {
+		// Meter view 0 only; apply the same exposure to all views.
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[PASS_HIST]);
+		rd->compute_list_bind_uniform_set(cl, uset(PASS_HIST, rb->get_color_layer(0)), 0);
+		rd->compute_list_set_push_constant(cl, pc, pc.size());
+		rd->compute_list_dispatch(cl, (msize.x + 15) / 16, (msize.y + 15) / 16, 1);
+		rd->compute_list_add_barrier(cl);
 
-	rd->compute_list_bind_compute_pipeline(cl, pipelines[PASS_REDUCE]);
-	rd->compute_list_bind_uniform_set(cl, uset(PASS_REDUCE, RID()), 0);
-	rd->compute_list_set_push_constant(cl, pc, pc.size());
-	rd->compute_list_dispatch(cl, 1, 1, 1);
-	rd->compute_list_add_barrier(cl);
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[PASS_REDUCE]);
+		rd->compute_list_bind_uniform_set(cl, uset(PASS_REDUCE, RID()), 0);
+		rd->compute_list_set_push_constant(cl, pc, pc.size());
+		rd->compute_list_dispatch(cl, 1, 1, 1);
+		if (apply_pass) {
+			rd->compute_list_add_barrier(cl);
+		}
+	}
 
-	rd->compute_list_bind_compute_pipeline(cl, pipelines[PASS_APPLY]);
-	rd->compute_list_set_push_constant(cl, pc, pc.size());
-	for (uint32_t view = 0; view < rb->get_view_count(); view++) {
-		rd->compute_list_bind_uniform_set(cl, uset(PASS_APPLY, rb->get_color_layer(view)), 0);
-		rd->compute_list_dispatch(cl, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+	if (apply_pass) {
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[PASS_APPLY]);
+		rd->compute_list_set_push_constant(cl, pc, pc.size());
+		for (uint32_t view = 0; view < rb->get_view_count(); view++) {
+			rd->compute_list_bind_uniform_set(cl, uset(PASS_APPLY, rb->get_color_layer(view)), 0);
+			rd->compute_list_dispatch(cl, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+		}
 	}
 	rd->compute_list_end();
 	rd->capture_timestamp("goghot_exposure_end");
+
+	if (apply_pass && (++frame_counter & 7u) == 0u && !readback_pending.exchange(true)) {
+		rd->buffer_get_data_async(state_buffer, callable_mp(this, &GoghotHistogramExposure::_on_state_read), 0, 8);
+	}
+}
+
+void GoghotHistogramExposure::_on_state_read(const PackedByteArray &p_data) {
+	if (p_data.size() >= 4) {
+		current_ev.store(p_data.decode_float(0));
+	}
+	readback_pending.store(false);
 }
 
 void GoghotHistogramExposure::_notification(int p_what) {
@@ -165,6 +192,10 @@ void GoghotHistogramExposure::_notification(int p_what) {
 
 GoghotHistogramExposure::GoghotHistogramExposure() {
 	set_effect_callback_type(EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
+	// Also called before transparent objects (engine patch); an engine without the property ignores the set.
+	const int pre = 1 << int(EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT);
+	set("extra_callback_types", pre);
+	set_access_resolved_color(true); // MSAA: meter the resolved opaque image before transparent objects
 	_create_resources();
 }
 
@@ -181,7 +212,7 @@ void GoghotHistogramExposure::_bind_methods() {
 	GOGHOT_BIND(Variant::FLOAT, high_percentile, PROPERTY_HINT_RANGE, "0,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, key, PROPERTY_HINT_RANGE, "0.01,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, compensation_ev, PROPERTY_HINT_RANGE, "-8,8,0.1,suffix:EV")
-	GOGHOT_BIND(Variant::FLOAT, min_ev, PROPERTY_HINT_RANGE, "-16,16,0.1,suffix:EV")
+	GOGHOT_BIND(Variant::FLOAT, min_ev, PROPERTY_HINT_RANGE, "-24,16,0.1,suffix:EV")
 	GOGHOT_BIND(Variant::FLOAT, max_ev, PROPERTY_HINT_RANGE, "-16,16,0.1,suffix:EV")
 	GOGHOT_BIND(Variant::FLOAT, speed_up, PROPERTY_HINT_RANGE, "0,20,0.1,suffix:1/s")
 	GOGHOT_BIND(Variant::FLOAT, speed_down, PROPERTY_HINT_RANGE, "0,20,0.1,suffix:1/s")
@@ -190,6 +221,7 @@ void GoghotHistogramExposure::_bind_methods() {
 	GOGHOT_BIND(Variant::FLOAT, fixed_dt, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::BOOL, snap, PROPERTY_HINT_NONE, "")
 #undef GOGHOT_BIND
+	ClassDB::bind_method(D_METHOD("get_current_ev"), &GoghotHistogramExposure::get_current_ev);
 }
 
 } // namespace goghot
