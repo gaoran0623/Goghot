@@ -94,6 +94,10 @@ void RendererSceneRender::compositor_effect_set_callback(RID p_effect, RSE::Comp
 	compositor_storage.compositor_effect_set_callback(p_effect, p_callback_type, p_callback);
 }
 
+void RendererSceneRender::compositor_effect_set_extra_callback_types(RID p_effect, uint32_t p_types) {
+	compositor_storage.compositor_effect_set_extra_callback_types(p_effect, p_types);
+}
+
 void RendererSceneRender::compositor_effect_set_flag(RID p_effect, RSE::CompositorEffectFlags p_flag, bool p_set) {
 	compositor_storage.compositor_effect_set_flag(p_effect, p_flag, p_set);
 }

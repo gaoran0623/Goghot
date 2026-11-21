@@ -53,6 +53,7 @@ private:
 	RID rid;
 	bool enabled = true;
 	EffectCallbackType effect_callback_type = EFFECT_CALLBACK_TYPE_POST_TRANSPARENT;
+	int extra_callback_types = 0; // bit per EffectCallbackType
 
 	bool access_resolved_color = false;
 	bool access_resolved_depth = false;
@@ -77,6 +78,9 @@ public:
 
 	void set_effect_callback_type(EffectCallbackType p_callback_type);
 	EffectCallbackType get_effect_callback_type() const;
+
+	void set_extra_callback_types(int p_types);
+	int get_extra_callback_types() const;
 
 	void set_access_resolved_color(bool p_enabled);
 	bool get_access_resolved_color() const;

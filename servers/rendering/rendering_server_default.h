@@ -832,6 +832,7 @@ public:
 	FUNCRIDSPLIT(compositor_effect)
 	FUNC2(compositor_effect_set_enabled, RID, bool)
 	FUNC3(compositor_effect_set_callback, RID, RSE::CompositorEffectCallbackType, const Callable &)
+	FUNC2(compositor_effect_set_extra_callback_types, RID, uint32_t)
 	FUNC3(compositor_effect_set_flag, RID, RSE::CompositorEffectFlags, bool)
 
 	/* COMPOSITOR */

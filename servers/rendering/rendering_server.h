@@ -647,6 +647,7 @@ public:
 	virtual RID compositor_effect_create() = 0;
 	virtual void compositor_effect_set_enabled(RID p_effect, bool p_enabled) = 0;
 	virtual void compositor_effect_set_callback(RID p_effect, RSE::CompositorEffectCallbackType p_callback_type, const Callable &p_callback) = 0;
+	virtual void compositor_effect_set_extra_callback_types(RID p_effect, uint32_t p_types) = 0;
 	virtual void compositor_effect_set_flag(RID p_effect, RSE::CompositorEffectFlags p_flag, bool p_set) = 0;
 
 	/* COMPOSITOR API */

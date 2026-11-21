@@ -42,6 +42,7 @@ private:
 	struct CompositorEffect {
 		bool is_enabled = true;
 		RSE::CompositorEffectCallbackType callback_type;
+		uint32_t extra_callback_types = 0; // bit per CompositorEffectCallbackType: also called there
 		Callable callback;
 
 		BitField<RSE::CompositorEffectFlags> flags = {};
@@ -81,6 +82,9 @@ public:
 
 	void compositor_effect_set_callback(RID p_effect, RSE::CompositorEffectCallbackType p_callback_type, const Callable &p_callback);
 	RSE::CompositorEffectCallbackType compositor_effect_get_callback_type(RID p_effect) const;
+	void compositor_effect_set_extra_callback_types(RID p_effect, uint32_t p_types);
+	// Whether the effect is called at p_callback_type (its own type or one of its extra types; ANY matches all).
+	bool compositor_effect_runs_at(RID p_effect, RSE::CompositorEffectCallbackType p_callback_type) const;
 	Callable compositor_effect_get_callback(RID p_effect) const;
 
 	void compositor_effect_set_flag(RID p_effect, RSE::CompositorEffectFlags p_flag, bool p_set);

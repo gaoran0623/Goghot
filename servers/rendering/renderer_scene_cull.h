@@ -1219,6 +1219,7 @@ public:
 
 	PASS2(compositor_effect_set_enabled, RID, bool)
 	PASS3(compositor_effect_set_callback, RID, RSE::CompositorEffectCallbackType, const Callable &)
+	PASS2(compositor_effect_set_extra_callback_types, RID, uint32_t)
 	PASS3(compositor_effect_set_flag, RID, RSE::CompositorEffectFlags, bool)
 
 	// Compositor

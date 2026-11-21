@@ -109,6 +109,23 @@ RSE::CompositorEffectCallbackType RendererCompositorStorage::compositor_effect_g
 	return effect->callback_type;
 }
 
+void RendererCompositorStorage::compositor_effect_set_extra_callback_types(RID p_effect, uint32_t p_types) {
+	CompositorEffect *effect = compositor_effects_owner.get_or_null(p_effect);
+	ERR_FAIL_NULL(effect);
+
+	effect->extra_callback_types = p_types;
+}
+
+bool RendererCompositorStorage::compositor_effect_runs_at(RID p_effect, RSE::CompositorEffectCallbackType p_callback_type) const {
+	if (p_callback_type == RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_ANY) {
+		return true;
+	}
+	CompositorEffect *effect = compositor_effects_owner.get_or_null(p_effect);
+	ERR_FAIL_NULL_V(effect, false);
+
+	return effect->callback_type == p_callback_type || (effect->extra_callback_types & (1u << uint32_t(p_callback_type))) != 0;
+}
+
 Callable RendererCompositorStorage::compositor_effect_get_callback(RID p_effect) const {
 	CompositorEffect *effect = compositor_effects_owner.get_or_null(p_effect);
 	ERR_FAIL_NULL_V(effect, Callable());
@@ -182,7 +199,7 @@ Vector<RID> RendererCompositorStorage::compositor_get_compositor_effects(RID p_c
 		Vector<RID> effects;
 
 		for (RID rid : compositor->compositor_effects) {
-			if ((!p_enabled_only || compositor_effect_get_enabled(rid)) && (p_callback_type == RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_ANY || compositor_effect_get_callback_type(rid) == p_callback_type)) {
+			if ((!p_enabled_only || compositor_effect_get_enabled(rid)) && compositor_effect_runs_at(rid, p_callback_type)) {
 				effects.push_back(rid);
 			}
 		}
@@ -200,8 +217,7 @@ Vector<RID> RendererCompositorStorage::get_view_effects(RID p_compositor, bool p
 	}
 	if (p_goghot_gi) {
 		for (const RID &rid : goghot_gi_effects) {
-			if (is_compositor_effect(rid) && (!p_enabled_only || compositor_effect_get_enabled(rid)) &&
-					(p_callback_type == RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_ANY || compositor_effect_get_callback_type(rid) == p_callback_type)) {
+			if (is_compositor_effect(rid) && (!p_enabled_only || compositor_effect_get_enabled(rid)) && compositor_effect_runs_at(rid, p_callback_type)) {
 				effects.push_back(rid);
 			}
 		}

@@ -1113,6 +1113,14 @@
 				Sets the callback type ([param callback_type]) and callback method([param callback]) for this rendering effect.
 			</description>
 		</method>
+		<method name="compositor_effect_set_extra_callback_types">
+			<return type="void" />
+			<param index="0" name="effect" type="RID" />
+			<param index="1" name="types" type="int" />
+			<description>
+				Sets additional callback types for this rendering effect, as a bit field with one bit per [enum CompositorEffectCallbackType]. See [member CompositorEffect.extra_callback_types].
+			</description>
+		</method>
 		<method name="compositor_effect_set_enabled">
 			<return type="void" />
 			<param index="0" name="effect" type="RID" />

@@ -45,6 +45,10 @@ void CompositorEffect::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_effect_callback_type"), &CompositorEffect::get_effect_callback_type);
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "effect_callback_type", PROPERTY_HINT_ENUM, "Pre Opaque,Post Opaque,Post Sky,Pre Transparent,Post Transparent"), "set_effect_callback_type", "get_effect_callback_type");
 
+	ClassDB::bind_method(D_METHOD("set_extra_callback_types", "types"), &CompositorEffect::set_extra_callback_types);
+	ClassDB::bind_method(D_METHOD("get_extra_callback_types"), &CompositorEffect::get_extra_callback_types);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "extra_callback_types", PROPERTY_HINT_FLAGS, "Pre Opaque,Post Opaque,Post Sky,Pre Transparent,Post Transparent"), "set_extra_callback_types", "get_extra_callback_types");
+
 	ClassDB::bind_method(D_METHOD("set_access_resolved_color", "enable"), &CompositorEffect::set_access_resolved_color);
 	ClassDB::bind_method(D_METHOD("get_access_resolved_color"), &CompositorEffect::get_access_resolved_color);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "access_resolved_color"), "set_access_resolved_color", "get_access_resolved_color");
@@ -125,6 +129,19 @@ void CompositorEffect::set_effect_callback_type(EffectCallbackType p_callback_ty
 
 CompositorEffect::EffectCallbackType CompositorEffect::get_effect_callback_type() const {
 	return effect_callback_type;
+}
+
+void CompositorEffect::set_extra_callback_types(int p_types) {
+	extra_callback_types = p_types;
+	if (rid.is_valid()) {
+		RenderingServer *rs = RenderingServer::get_singleton();
+		ERR_FAIL_NULL(rs);
+		rs->compositor_effect_set_extra_callback_types(rid, uint32_t(extra_callback_types));
+	}
+}
+
+int CompositorEffect::get_extra_callback_types() const {
+	return extra_callback_types;
 }
 
 void CompositorEffect::set_access_resolved_color(bool p_enabled) {

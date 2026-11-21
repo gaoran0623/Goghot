@@ -42,6 +42,9 @@
 		<member name="enabled" type="bool" setter="set_enabled" getter="get_enabled">
 			If [code]true[/code] this rendering effect is applied to any viewport it is added to.
 		</member>
+		<member name="extra_callback_types" type="int" setter="set_extra_callback_types" getter="get_extra_callback_types" default="0">
+			Additional stages at which [method _render_callback] is called, as a bit field with one bit per [enum EffectCallbackType] ([code]1 &lt;&lt; type[/code]). The effect is always called at [member effect_callback_type]; [param effect_callback_type] in [method _render_callback] tells which stage is running. For example an exposure effect can measure the scene before transparent objects are drawn and apply the result after them.
+		</member>
 		<member name="needs_motion_vectors" type="bool" setter="set_needs_motion_vectors" getter="get_needs_motion_vectors">
 			If [code]true[/code] this triggers motion vectors being calculated during the opaque render state.
 			[b]Note:[/b] In [method _render_callback], to access the motion vector buffer use:
