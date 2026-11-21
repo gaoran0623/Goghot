@@ -159,8 +159,24 @@ void refl_ray(uint i) {
 	refl[i].origin.w = 1.0;
 }
 
+// Short-range AO ray: visibility only (shadow casters), up to its length.
+void ao_ray(uint i) {
+	if (i >= uint(fr.ao_grid.x * fr.ao_grid.y)) {
+		return;
+	}
+	AORay r = ao_rays[i];
+	if (r.o.w <= 0.0) {
+		return;
+	}
+	ao_rays[i].d.w = trace_shadow(r.o.xyz, r.d.xyz, r.o.w);
+}
+
 void main() {
 	uint ray_index = gl_LaunchIDEXT.x;
+	if (fr.ao_grid.z != 0 && ray_index >= uint(fr.ao_grid.w)) {
+		ao_ray(ray_index - uint(fr.ao_grid.w));
+		return;
+	}
 	if (fr.refl_grid.z != 0 && ray_index >= uint(fr.refl_grid.w)) {
 		refl_ray(ray_index - uint(fr.refl_grid.w));
 		return;

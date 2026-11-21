@@ -48,6 +48,8 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 		PASS_REFL_TRACE,
 		PASS_REFL_RESOLVE,
 		PASS_COPY,
+		PASS_AO_PREP,
+		PASS_AO_TEMPORAL,
 		PASS_MAX
 	};
 
@@ -69,6 +71,15 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	int filter_widen_frames = 8;
 	// Directional probes: per-probe L1 SH, evaluated with each pixel's normal (gi_common.glsl).
 	bool directional_probes = true;
+	// Short-range AO (tier A): strength (0 = off), ray length in probe spacings, history frames after which a
+	// texel traces one frame in four, history cap. Off by default: measured 2026-11-22 against Cycles it
+	// darkens contact areas the probes already darken (cornell_box FLIP 0.0547 -> 0.0621, indoor_window
+	// 0.0538 -> 0.0562 at radius 0.5; sponza 0.0760 -> 0.0754). Making it pay needs the probe rays to leave
+	// the near field to it (as Lumen does), which also drops near-field colour bleeding.
+	float short_range_ao = 0.0f;
+	float ao_radius = 0.5f;
+	int ao_stable_frames = 16;
+	int ao_max_frames = 64;
 	godot::Color sky_color = godot::Color(0, 0, 0);
 	float sky_energy = 1.0f;
 	godot::PackedColorArray sky_sh;
@@ -113,6 +124,8 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	godot::RID probes, counter, adaptive_map, rays, radiance, filtered;
 	godot::RID ray_dirs, guide[2], guide_mapped; // see gi_ray_sample.glsl
 	godot::RID sh, sh_filtered; // directional probes (SH_STRIDE vec4 per probe)
+	godot::RID ao_rays, ao_hist[2]; // short-range AO (half resolution)
+	godot::Vector2i ao_size;
 	godot::RID resolved;
 	godot::RID history[2], aux[2], moments[2];
 	godot::RID refl_rays, refl_history[2];
@@ -191,6 +204,10 @@ public:
 	GOGHOT_PROP(bool, guide_rays)
 	GOGHOT_PROP(int, filter_widen_frames)
 	GOGHOT_PROP(bool, directional_probes)
+	GOGHOT_PROP(float, short_range_ao)
+	GOGHOT_PROP(float, ao_radius)
+	GOGHOT_PROP(int, ao_stable_frames)
+	GOGHOT_PROP(int, ao_max_frames)
 	GOGHOT_PROP(godot::Color, sky_color)
 	GOGHOT_PROP(float, sky_energy)
 	GOGHOT_PROP(godot::PackedColorArray, sky_sh)

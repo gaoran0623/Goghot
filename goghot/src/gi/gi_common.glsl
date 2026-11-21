@@ -50,6 +50,8 @@ layout(set = 0, binding = 0, std140) uniform Frame {
 	vec4 vox_origin[3]; // tier B clipmap cascades: xyz world min corner, w voxel size
 	ivec4 vox_params; // x: voxels per axis, y: cascades, z: tier B active, w: bounce rays per voxel face
 	vec4 sky_sh[9]; // L2 spherical harmonics of the sky radiance (linear, world space), used when sky.w > 0.5
+	ivec4 ao_grid; // short-range AO: xy half resolution size, z enabled (tier A), w launch index where AO rays start
+	vec4 ao_params; // x strength (0 = off), y ray length in probe spacings, z stable frames, w max history frames
 }
 fr;
 
@@ -183,6 +185,43 @@ vec3 sh_directional_ratio(vec4 r, vec4 g, vec4 b, vec3 n_probe, vec3 n) {
 		ratio[c] = at_probe[c] > 1e-6 ? clamp(max(at_pixel[c], 0.0) / at_probe[c], 0.25, 4.0) : 1.0;
 	}
 	return ratio;
+}
+
+// Short-range AO ray (gi_ao_prep.glsl -> world tracer -> gi_ao_temporal.glsl).
+struct AORay {
+	vec4 o; // xyz world origin, w ray length (0: no ray this frame)
+	vec4 d; // xyz world direction, w visibility written by the world tracer (-1: not traced)
+};
+
+// Full resolution pixel an AO half-resolution texel samples this frame (rotates through its 2x2 block).
+ivec2 ao_pixel(ivec2 hp) {
+	ivec2 off = ivec2(fr.frame & 1, (fr.frame >> 1) & 1);
+	return min(hp * 2 + off, fr.size - 1);
+}
+
+// AO history (r = AO, g = frames) at the reprojected position of view point p, validated like the GI
+// history (previous linear depth and normal); (1, 0) when there is none.
+vec2 ao_history(vec3 p, vec3 n, sampler2D ao_prev, sampler2D aux_prev) {
+	if (fr.has_history == 0) {
+		return vec2(1.0, 0.0);
+	}
+	vec4 pv = fr.cur_to_prev_view * vec4(p, 1.0);
+	vec4 pc4 = fr.prev_proj * pv;
+	if (pc4.w <= 0.0) {
+		return vec2(1.0, 0.0);
+	}
+	vec2 puv = (pc4.xy / pc4.w) * 0.5 + 0.5;
+	if (any(lessThan(puv, vec2(0.0))) || any(greaterThanEqual(puv, vec2(1.0)))) {
+		return vec2(1.0, 0.0);
+	}
+	ivec2 ppix = ivec2(puv * vec2(fr.size));
+	vec4 aux = texelFetch(aux_prev, ppix, 0);
+	vec3 n_prev = normalize(mat3(fr.cur_to_prev_view) * n);
+	if (!(aux.w > 0.0 && abs(aux.w + pv.z) < -pv.z * 0.05 && dot(n_prev, aux.xyz) > 0.8)) {
+		return vec2(1.0, 0.0);
+	}
+	vec2 h = texelFetch(ao_prev, min(ppix / 2, fr.ao_grid.xy - 1), 0).rg;
+	return h.g > 0.0 ? h : vec2(1.0, 0.0);
 }
 
 vec3 probe_ray_origin(Probe pr) {

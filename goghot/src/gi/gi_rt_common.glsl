@@ -41,6 +41,7 @@ layout(set = 0, binding = 12, std430) restrict readonly buffer UVs { vec2 uvs[];
 layout(set = 0, binding = 13) uniform texture2D textures[128];
 layout(set = 0, binding = 14) uniform sampler texture_sampler;
 layout(set = 0, binding = 15, std430) restrict readonly buffer RayDirs { vec4 ray_dirs[]; }; // gi_ray_sample.glsl
+layout(set = 0, binding = 16, std430) restrict buffer AORays { AORay ao_rays[]; }; // gi_ao_prep.glsl
 
 // Texture coordinate and albedo texture lookup at a hit (closest and any hit).
 vec2 hit_uv(Geo g, uint prim, vec2 bary) {

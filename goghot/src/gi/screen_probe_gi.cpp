@@ -15,6 +15,8 @@
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
+#include "gi/gi_ao_prep.glsl.gen.h"
+#include "gi/gi_ao_temporal.glsl.gen.h"
 #include "gi/gi_common.glsl.gen.h"
 #include "gi/gi_copy.glsl.gen.h"
 #include "gi/gi_debug.glsl.gen.h"
@@ -91,8 +93,10 @@ struct FrameUBO {
 	float vox_origin[3][4];
 	int32_t vox_params[4];
 	float sky_sh[9][4];
+	int32_t ao_grid[4];
+	float ao_params[4];
 };
-static_assert(sizeof(FrameUBO) == 768, "Frame UBO layout");
+static_assert(sizeof(FrameUBO) == 800, "Frame UBO layout");
 
 void store(const Projection &p_m, float *r_out) {
 	for (int c = 0; c < 4; c++) {
@@ -136,7 +140,7 @@ void GoghotScreenProbeGI::_create_pipelines() {
 		return;
 	}
 	const char *bodies[PASS_MAX] = { GI_HZB_COPY_GLSL, GI_HZB_DOWN_GLSL, GI_PROBE_PLACE_GLSL, GI_PROBE_ADAPTIVE_GLSL, GI_RAY_SAMPLE_GLSL,
-		GI_TRACE_GLSL, GI_GATHER_GLSL, GI_FILTER_GLSL, GI_RESOLVE_GLSL, GI_TEMPORAL_GLSL, GI_FOG_ACCUMULATE_GLSL, GI_REFL_TRACE_GLSL, GI_REFL_RESOLVE_GLSL, GI_COPY_GLSL };
+		GI_TRACE_GLSL, GI_GATHER_GLSL, GI_FILTER_GLSL, GI_RESOLVE_GLSL, GI_TEMPORAL_GLSL, GI_FOG_ACCUMULATE_GLSL, GI_REFL_TRACE_GLSL, GI_REFL_RESOLVE_GLSL, GI_COPY_GLSL, GI_AO_PREP_GLSL, GI_AO_TEMPORAL_GLSL };
 	for (int i = 0; i < PASS_MAX; i++) {
 		Ref<RDShaderSource> src;
 		src.instantiate();
@@ -204,7 +208,7 @@ void GoghotScreenProbeGI::_free_sized() {
 		rd->free_rid(m);
 	}
 	hzb_mips.clear();
-	RID *rids[] = { &hzb, &probes, &counter, &adaptive_map, &rays, &ray_dirs, &guide[0], &guide[1], &guide_mapped, &radiance, &filtered, &sh, &sh_filtered, &resolved, &history[0], &history[1], &aux[0], &aux[1], &moments[0], &moments[1], &prev_color, &refl_rays, &refl_history[0], &refl_history[1] };
+	RID *rids[] = { &hzb, &probes, &counter, &adaptive_map, &rays, &ray_dirs, &guide[0], &guide[1], &guide_mapped, &radiance, &filtered, &sh, &sh_filtered, &resolved, &history[0], &history[1], &aux[0], &aux[1], &moments[0], &moments[1], &prev_color, &refl_rays, &refl_history[0], &refl_history[1], &ao_rays, &ao_hist[0], &ao_hist[1] };
 	for (RID *r : rids) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
@@ -311,6 +315,11 @@ void GoghotScreenProbeGI::_ensure_size(const Vector2i &p_size) {
 	}
 	prev_color = _tex(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, size, 1, storage_sample);
 	refl_size = (size + Vector2i(1, 1)) / 2;
+	ao_size = (size + Vector2i(1, 1)) / 2;
+	ao_rays = rd->storage_buffer_create(ao_size.x * ao_size.y * 32);
+	for (int i = 0; i < 2; i++) {
+		ao_hist[i] = _tex(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, ao_size, 1, storage_sample);
+	}
 	refl_rays = rd->storage_buffer_create(refl_size.x * refl_size.y * 48);
 	for (int i = 0; i < 2; i++) {
 		refl_history[i] = _tex(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, size, 1, storage_sample);
@@ -522,6 +531,17 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	f.refl_params[1] = float(MAX(reflection_min_frames, 1));
 	f.refl_params[2] = float(MAX(reflection_max_frames, 1));
 	f.refl_params[3] = 32.0f;
+	// Short-range AO rays follow the reflection rays in the world tracer launch (tier A only).
+	const bool ao_active = world_active && active_tier == TRACER_A && short_range_ao > 0.0f;
+	const uint32_t ao_ray_count = ao_active ? uint32_t(ao_size.x * ao_size.y) : 0u;
+	f.ao_grid[0] = ao_size.x;
+	f.ao_grid[1] = ao_size.y;
+	f.ao_grid[2] = ao_active ? 1 : 0;
+	f.ao_grid[3] = total_probes * 32 + int32_t(fog_ray_total) + (reflections ? refl_size.x * refl_size.y : 0);
+	f.ao_params[0] = CLAMP(short_range_ao, 0.0f, 1.0f);
+	f.ao_params[1] = MAX(ao_radius, 0.0f);
+	f.ao_params[2] = float(MAX(ao_stable_frames, 1));
+	f.ao_params[3] = float(MAX(ao_max_frames, 1));
 	PackedByteArray ubo;
 	ubo.resize(sizeof(f));
 	memcpy(ubo.ptrw(), &f, sizeof(f));
@@ -594,16 +614,25 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(5, refl_rays));
 		_dispatch(cl, PASS_REFL_TRACE, u, (refl_size.x + 7) / 8, (refl_size.y + 7) / 8);
 	}
+	if (ao_active) { // Short-range AO rays (half resolution), set up for the world tracer
+		TypedArray<RDUniform> u;
+		u.push_back(depth_u(1));
+		u.push_back(normal_u(2));
+		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, nearest_sampler, ao_hist[ping ^ 1]));
+		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, nearest_sampler, aux[ping ^ 1]));
+		u.push_back(buf(5, ao_rays));
+		_dispatch(cl, PASS_AO_PREP, u, (ao_size.x + 7) / 8, (ao_size.y + 7) / 8);
+	}
 	rd->compute_list_end();
 	rd->capture_timestamp("goghot_world_trace");
 	if (world_active) {
 		const uint32_t refl_ray_count = reflections ? uint32_t(refl_size.x * refl_size.y) : 0u;
-		const uint32_t launch = uint32_t(total_probes) * 32u + fog_ray_total + refl_ray_count;
+		const uint32_t launch = uint32_t(total_probes) * 32u + fog_ray_total + refl_ray_count + ao_ray_count;
 		if (active_tier == TRACER_B) {
 			world.voxel_update(frame_ubo);
 			world.voxel_trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, launch);
 		} else {
-			world.trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, launch);
+			world.trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, ao_rays, launch);
 		}
 	}
 	rd->capture_timestamp("goghot_gather");
@@ -643,6 +672,16 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(7, sh_filtered));
 		_dispatch(cl2, PASS_RESOLVE, u, groups8.x, groups8.y);
 	}
+	if (ao_active) { // Short-range AO accumulation
+		TypedArray<RDUniform> u;
+		u.push_back(depth_u(1));
+		u.push_back(normal_u(2));
+		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, nearest_sampler, ao_hist[ping ^ 1]));
+		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, nearest_sampler, aux[ping ^ 1]));
+		u.push_back(buf(5, ao_rays));
+		u.push_back(img(6, ao_hist[ping]));
+		_dispatch(cl2, PASS_AO_TEMPORAL, u, (ao_size.x + 7) / 8, (ao_size.y + 7) / 8);
+	}
 	{ // Temporal + output
 		TypedArray<RDUniform> u;
 		u.push_back(depth_u(1));
@@ -656,6 +695,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(img(9, reflection));
 		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, nearest_sampler, moments[ping ^ 1]));
 		u.push_back(img(11, moments[ping]));
+		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 12, nearest_sampler, ao_hist[ping]));
 		_dispatch(cl2, PASS_TEMPORAL, u, groups8.x, groups8.y);
 	}
 	if (reflections) { // Reflection resolve (full resolution) -> rbgi/reflection
@@ -847,6 +887,10 @@ void GoghotScreenProbeGI::_bind_methods() {
 	GOGHOT_BIND(Variant::BOOL, guide_rays, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::INT, filter_widen_frames, PROPERTY_HINT_RANGE, "0,48,1")
 	GOGHOT_BIND(Variant::BOOL, directional_probes, PROPERTY_HINT_NONE, "")
+	GOGHOT_BIND(Variant::FLOAT, short_range_ao, PROPERTY_HINT_RANGE, "0,1,0.01")
+	GOGHOT_BIND(Variant::FLOAT, ao_radius, PROPERTY_HINT_RANGE, "0.25,8,0.05")
+	GOGHOT_BIND(Variant::INT, ao_stable_frames, PROPERTY_HINT_RANGE, "1,64,1")
+	GOGHOT_BIND(Variant::INT, ao_max_frames, PROPERTY_HINT_RANGE, "1,128,1")
 	GOGHOT_BIND(Variant::COLOR, sky_color, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::FLOAT, sky_energy, PROPERTY_HINT_RANGE, "0,16,0.01")
 	GOGHOT_BIND(Variant::PACKED_COLOR_ARRAY, sky_sh, PROPERTY_HINT_NONE, "")

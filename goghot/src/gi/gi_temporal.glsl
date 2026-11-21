@@ -23,6 +23,7 @@ layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D ambient
 layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D reflection_out;
 layout(set = 0, binding = 10) uniform sampler2D moments_prev; // fast EMA: rgb = color, a = luminance 2nd moment
 layout(rgba32f, set = 0, binding = 11) uniform restrict writeonly image2D moments_cur;
+layout(set = 0, binding = 12) uniform sampler2D ao_tex; // short-range AO (gi_ao_temporal.glsl), half resolution
 
 const float FAST_FRAMES = 4.0;
 
@@ -101,5 +102,29 @@ void main() {
 	imageStore(history_cur, pix, result);
 	imageStore(aux_cur, pix, vec4(n, -p.z));
 	imageStore(moments_cur, pix, mom_out);
-	imageStore(ambient_out, pix, vec4(result.rgb, 1.0));
+	// Short-range AO darkens the output only (the GI history stays unoccluded, so AO does not compound).
+	// Depth-aware 3x3 average of the half resolution AO around the pixel (one visibility ray per texel per
+	// frame leaves speckle even after accumulation).
+	float ao = 1.0;
+	if (fr.ao_grid.z != 0 && fr.ao_params.x > 0.0) {
+		ivec2 hc = min(pix / 2, fr.ao_grid.xy - 1);
+		float lin = -p.z;
+		vec2 acc = vec2(0.0);
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				ivec2 h = clamp(hc + ivec2(x, y), ivec2(0), fr.ao_grid.xy - 1);
+				vec4 a = texelFetch(ao_tex, h, 0);
+				if (a.b <= 0.0) {
+					continue;
+				}
+				float dz = abs(a.b - lin) / (lin * 0.03);
+				float w = exp(-dz * dz) * (x == 0 && y == 0 ? 2.0 : 1.0);
+				acc += vec2(a.r * w, w);
+			}
+		}
+		if (acc.y > 1e-3) {
+			ao = mix(1.0, acc.x / acc.y, fr.ao_params.x);
+		}
+	}
+	imageStore(ambient_out, pix, vec4(result.rgb * ao, 1.0));
 }
