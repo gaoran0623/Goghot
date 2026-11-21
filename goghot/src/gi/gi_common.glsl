@@ -37,12 +37,12 @@ layout(set = 0, binding = 0, std140) uniform Frame {
 	float cache_min_cell; // radiance cache cell size at distance 0 (m)
 	float cache_cell_scale; // cell size grows with distance * scale
 	float cache_max_frames; // temporal accumulation cap of cache entries
-	float pad3;
+	int guide_enabled; // lighting importance sampling of probe rays (gi_ray_sample.glsl)
 	ivec4 fog_grid; // x: voxels per axis, y: rays per voxel, z: enabled, w: probe ray count (fog rays follow)
 	vec4 fog_origin; // xyz: world position of voxel (0,0,0) min corner, w: voxel size
 	ivec4 fog_shift; // xyz: voxel offset of this volume in the previous one
 	float fog_max_frames;
-	float pad4;
+	float filter_widen_frames; // probe filter grows to 5x5 where the pixel history is shorter (0 = off)
 	float pad5;
 	float pad6;
 	ivec4 refl_grid; // xy: half resolution size, z: enabled, w: launch index where reflection rays start
@@ -125,18 +125,38 @@ float hash_f(uint x) {
 	return float(hash_u(x) >> 8) * (1.0 / 16777216.0);
 }
 
-// Per-probe ray i (cosine distributed around n, Hammersley + per-probe/frame rotation).
-// Shared by the screen trace and the world tracer so both see the same ray.
-vec3 probe_ray_dir(uint probe_index, uint lane, vec3 n) {
-	vec3 t = normalize(abs(n.y) < 0.99 ? cross(n, vec3(0, 1, 0)) : cross(n, vec3(1, 0, 0)));
-	vec3 b = cross(n, t);
-	uint seed = probe_index * 7177u + uint(fr.frame) * 31337u;
-	uint bits = bitfieldReverse(lane);
-	vec2 h = vec2((float(lane) + 0.5) / float(fr.rays), float(bits) * 2.3283064365386963e-10);
-	vec2 u = fract(h + vec2(hash_f(seed), hash_f(seed + 1u)));
+// Lighting importance sampling (Lumen-style guiding). A probe's hemisphere is split into 32 bins of
+// equal cosine-weighted solid angle: 4 bins in u.x = sin^2(theta) times 8 in phi, around the WORLD
+// normal (so the bins of a surface do not change when the camera turns). Each frame the gather pass
+// stores the mean luminance seen per bin (GUIDE_STRIDE vec4 per probe: 8 x 4 bins, world normal +
+// valid, world position); the next frame's probe at the same surface draws half its rays from that
+// distribution (bright directions such as a sunlit floor seen from a ceiling get more rays), half
+// cosine distributed. The estimator weight of a ray is 1 / (0.5 + 0.5 * 32 * q_bin) (balance
+// heuristic of the two halves), so the result stays unbiased and a wrong guide only costs variance.
+const uint GUIDE_BINS = 32u;
+const uint GUIDE_STRIDE = 10u; // vec4s per probe in the guide buffers
+const uint MAPPED_STRIDE = 9u; // vec4s per probe in the mapped guide: 8 x 4 bins + (sum, valid, 0, 0)
+
+void probe_world_frame(vec3 nw, out vec3 t, out vec3 b) {
+	t = normalize(abs(nw.y) < 0.99 ? cross(nw, vec3(0, 1, 0)) : cross(nw, vec3(1, 0, 0)));
+	b = cross(nw, t);
+}
+
+vec3 dir_from_u(vec2 u, vec3 nw, vec3 t, vec3 b) {
 	float r = sqrt(u.x);
 	float phi = 2.0 * PI * u.y;
-	return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u.x)));
+	return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + nw * sqrt(max(0.0, 1.0 - u.x)));
+}
+
+// Bin of a world direction d in the frame (nw, t, b): inverse of dir_from_u.
+uint guide_bin(vec3 d, vec3 nw, vec3 t, vec3 b) {
+	float c = clamp(dot(d, nw), 0.0, 1.0);
+	float ux = 1.0 - c * c;
+	float uy = atan(dot(d, b), dot(d, t)) / (2.0 * PI);
+	uy = uy < 0.0 ? uy + 1.0 : uy;
+	uint ix = min(uint(ux * 4.0), 3u);
+	uint iy = min(uint(uy * 8.0), 7u);
+	return ix + 4u * iy;
 }
 
 vec3 probe_ray_origin(Probe pr) {

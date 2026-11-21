@@ -930,7 +930,7 @@ bool GIWorldTracer::_update_scene(const GISceneSnapshot &p_snap, bool p_deformed
 	return true;
 }
 
-void GIWorldTracer::trace(const RID &p_frame_ubo, const RID &p_probes, const RID &p_rays, const RID &p_counter, const RID &p_fog_rays, const RID &p_refl, uint32_t p_ray_count) {
+void GIWorldTracer::trace(const RID &p_frame_ubo, const RID &p_probes, const RID &p_rays, const RID &p_counter, const RID &p_fog_rays, const RID &p_refl, const RID &p_ray_dirs, uint32_t p_ray_count) {
 	TypedArray<RDUniform> us;
 	us.push_back(uni(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p_frame_ubo));
 	us.push_back(uni(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 1, tlas));
@@ -956,6 +956,7 @@ void GIWorldTracer::trace(const RID &p_frame_ubo, const RID &p_probes, const RID
 		us.push_back(u);
 	}
 	us.push_back(uni(RD::UNIFORM_TYPE_SAMPLER, 14, texture_sampler));
+	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, p_ray_dirs));
 	RID uset = UniformSetCacheRD::get_cache(rt_shader, 0, us);
 	const int64_t list = rd->raytracing_list_begin();
 	rd->raytracing_list_bind_raytracing_pipeline(list, rt_pipeline);

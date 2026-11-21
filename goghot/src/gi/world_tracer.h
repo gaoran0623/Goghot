@@ -56,13 +56,13 @@ public:
 	uint32_t light_count() const { return lights_used; }
 
 	// Traces rays[] entries with w == 0 (see gi_rt_raygen.glsl). p_ray_count = probes * 32.
-	void trace(const godot::RID &p_frame_ubo, const godot::RID &p_probes, const godot::RID &p_rays, const godot::RID &p_counter, const godot::RID &p_fog_rays, const godot::RID &p_refl, uint32_t p_ray_count);
+	void trace(const godot::RID &p_frame_ubo, const godot::RID &p_probes, const godot::RID &p_rays, const godot::RID &p_counter, const godot::RID &p_fog_rays, const godot::RID &p_refl, const godot::RID &p_ray_dirs, uint32_t p_ray_count);
 	void resolve_cache(const godot::RID &p_frame_ubo);
 	// Tier B. voxel_setup() fills the clipmap placement (camera-centered, voxel snapped) for the UBO;
 	// voxel_update() voxelizes + injects light (needs the UBO), voxel_trace() resolves the rays.
 	void voxel_setup(const godot::Vector3 &p_camera, int p_resolution, float p_finest_size, float r_origin[VOXEL_CASCADES][4]);
 	void voxel_update(const godot::RID &p_frame_ubo);
-	void voxel_trace(const godot::RID &p_frame_ubo, const godot::RID &p_probes, const godot::RID &p_rays, const godot::RID &p_counter, const godot::RID &p_fog_rays, const godot::RID &p_refl, uint32_t p_ray_count);
+	void voxel_trace(const godot::RID &p_frame_ubo, const godot::RID &p_probes, const godot::RID &p_rays, const godot::RID &p_counter, const godot::RID &p_fog_rays, const godot::RID &p_refl, const godot::RID &p_ray_dirs, uint32_t p_ray_count);
 	void clear_cache();
 	// Debug view: 0 occupancy, 1/2 face normals, 3/4 face lit (the volume the last trace used).
 	godot::RID voxel_debug_texture(int p_which) const {

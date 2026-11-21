@@ -1,10 +1,36 @@
 // Spatial filter on probes: bilateral average with the 3x3 uniform probes around the probe tile,
-// weighted by plane distance and normal similarity.
+// weighted by plane distance and normal similarity. Where the previous frame's pixel history at the
+// probe is short (just disoccluded, or the camera moved) the temporal pass has little to average yet,
+// so the filter grows to 5x5 there (the outer ring weighted down); a long history keeps the 3x3 detail.
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 1, std430) restrict readonly buffer Probes { Probe probes[]; };
 layout(set = 0, binding = 2, std430) restrict readonly buffer Counter { uint counter[4]; };
 layout(set = 0, binding = 3, std430) restrict readonly buffer Radiance { vec4 radiance[]; };
 layout(set = 0, binding = 4, std430) restrict writeonly buffer Filtered { vec4 filtered[]; };
+layout(set = 0, binding = 5) uniform sampler2D history_prev; // rgb, a = count (gi_temporal.glsl)
+layout(set = 0, binding = 6) uniform sampler2D aux_prev; // view normal, linear depth
+
+// History length the temporal pass will find for this probe's surface (0 when it has none).
+float history_frames(Probe pr) {
+	if (fr.has_history == 0) {
+		return 0.0;
+	}
+	vec4 pv = fr.cur_to_prev_view * vec4(pr.pos.xyz, 1.0);
+	vec4 pc4 = fr.prev_proj * pv;
+	if (pc4.w <= 0.0) {
+		return 0.0;
+	}
+	vec2 puv = (pc4.xy / pc4.w) * 0.5 + 0.5;
+	if (any(lessThan(puv, vec2(0.0))) || any(greaterThanEqual(puv, vec2(1.0)))) {
+		return 0.0;
+	}
+	ivec2 ppix = ivec2(puv * vec2(fr.size));
+	vec4 aux = texelFetch(aux_prev, ppix, 0);
+	float expected_lin = -pv.z;
+	vec3 n_prev = normalize(mat3(fr.cur_to_prev_view) * pr.normal.xyz);
+	bool ok = aux.w > 0.0 && abs(aux.w - expected_lin) < expected_lin * 0.05 && dot(n_prev, aux.xyz) > 0.8;
+	return ok ? texelFetch(history_prev, ppix, 0).a : 0.0;
+}
 
 void main() {
 	uint i = gl_GlobalInvocationID.x;
@@ -22,8 +48,9 @@ void main() {
 	ivec2 pix = ivec2(pix_index % fr.size.x, pix_index / fr.size.x);
 	ivec2 tile = min(pix / fr.spacing, fr.probe_grid - 1);
 	vec4 sum = vec4(self.rgb, 1.0) * self.w;
-	for (int y = -1; y <= 1; y++) {
-		for (int x = -1; x <= 1; x++) {
+	int radius = (fr.filter_widen_frames > 0.0 && history_frames(pr) < fr.filter_widen_frames) ? 2 : 1;
+	for (int y = -radius; y <= radius; y++) {
+		for (int x = -radius; x <= radius; x++) {
 			ivec2 tt = tile + ivec2(x, y);
 			if (any(lessThan(tt, ivec2(0))) || any(greaterThanEqual(tt, fr.probe_grid))) {
 				continue;
@@ -38,6 +65,7 @@ void main() {
 				continue;
 			}
 			float w = plane_weight(pr.pos.xyz, pr.normal.xyz, q.pos.xyz) * normal_weight(pr.normal.xyz, q.normal.xyz);
+			w *= max(abs(x), abs(y)) > 1 ? 0.5 : 1.0;
 			sum += vec4(r.rgb, 1.0) * w;
 		}
 	}

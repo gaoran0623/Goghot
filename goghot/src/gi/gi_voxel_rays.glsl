@@ -16,6 +16,7 @@ struct ReflRay {
 	vec4 radiance;
 };
 layout(set = 0, binding = 12, std430) restrict buffer ReflRays { ReflRay refl[]; };
+layout(set = 0, binding = 13, std430) restrict readonly buffer RayDirs { vec4 ray_dirs[]; }; // gi_ray_sample.glsl
 
 vec3 shade_voxel_ray(vec3 o, vec3 d, float offset) {
 	ivec3 ht;
@@ -87,7 +88,7 @@ void main() {
 	}
 	Probe pr = probes[probe_index];
 	vec3 origin = (fr.view_to_world * vec4(probe_ray_origin(pr), 1.0)).xyz;
-	vec3 dir = normalize(mat3(fr.view_to_world) * probe_ray_dir(probe_index, lane, pr.normal.xyz));
+	vec3 dir = normalize(mat3(fr.view_to_world) * ray_dirs[ray_index].xyz);
 	vec3 nw = normalize(mat3(fr.view_to_world) * pr.normal.xyz);
 	int c = vox_cascade_of(origin);
 	float size = c >= 0 ? vox_size(c) : 0.0;

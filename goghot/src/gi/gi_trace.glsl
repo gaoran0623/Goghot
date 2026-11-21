@@ -1,4 +1,4 @@
-// Screen trace: one workgroup per probe, one cosine-distributed ray per thread.
+// Screen trace: one workgroup per probe, one ray per thread (directions from gi_ray_sample.glsl).
 // HZB march; a hit takes its radiance from the previous frame lit color (reprojected), which also
 // gives multi-bounce and emissive GI through frame feedback. Per-ray result in rays[]:
 //   w = 1: resolved (screen hit), w = 0: unresolved (left the screen / no data) -> world tracer,
@@ -8,6 +8,7 @@ layout(set = 0, binding = 2) uniform sampler2D prev_color; // previous frame HDR
 layout(set = 0, binding = 3, std430) restrict readonly buffer Probes { Probe probes[]; };
 layout(set = 0, binding = 4, std430) restrict readonly buffer Counter { uint counter[4]; };
 layout(set = 0, binding = 5, std430) restrict writeonly buffer Rays { vec4 rays[]; };
+layout(set = 0, binding = 6, std430) restrict readonly buffer RayDirs { vec4 ray_dirs[]; }; // gi_ray_sample.glsl
 
 void main() {
 	uint probe_index = gl_WorkGroupID.x;
@@ -19,7 +20,7 @@ void main() {
 	Probe pr = probes[probe_index];
 	vec4 result = vec4(0.0, 0.0, 0.0, -1.0); // w < 0: no ray (invalid probe / lane >= rays)
 	if (pr.pos.w > 0.5 && lane < uint(fr.rays)) {
-		vec3 dir = probe_ray_dir(probe_index, lane, pr.normal.xyz);
+		vec3 dir = ray_dirs[probe_index * 32u + lane].xyz;
 		vec2 hit_px;
 		result = vec4(0.0); // unresolved
 		if (trace_screen(probe_ray_origin(pr), dir, hit_px)) {
@@ -34,7 +35,7 @@ void main() {
 		}
 	}
 	if (result.w == 0.0 && fr.rt_enabled == 0) {
-		result = vec4(sky_radiance(normalize(mat3(fr.view_to_world) * probe_ray_dir(probe_index, lane, pr.normal.xyz))), 1.0); // no world tracer: sky
+		result = vec4(sky_radiance(normalize(mat3(fr.view_to_world) * ray_dirs[probe_index * 32u + lane].xyz)), 1.0); // no world tracer: sky
 	}
 	rays[probe_index * 32u + lane] = result;
 }

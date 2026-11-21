@@ -180,7 +180,7 @@ void main() {
 	Probe pr = probes[probe_index];
 	mat3 v2w = mat3(fr.view_to_world);
 	vec3 origin = (fr.view_to_world * vec4(probe_ray_origin(pr), 1.0)).xyz;
-	vec3 dir = normalize(v2w * probe_ray_dir(probe_index, lane, pr.normal.xyz));
+	vec3 dir = normalize(v2w * ray_dirs[ray_index].xyz);
 
 	vec3 radiance = sky_radiance(dir);
 	if (trace_hit(origin, dir)) {

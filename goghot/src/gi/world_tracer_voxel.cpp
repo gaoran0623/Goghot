@@ -382,7 +382,7 @@ void GIWorldTracer::voxel_update(const RID &p_frame_ubo) {
 	rd->capture_timestamp("goghot_gi.vox_light_end");
 }
 
-void GIWorldTracer::voxel_trace(const RID &p_frame_ubo, const RID &p_probes, const RID &p_rays, const RID &p_counter, const RID &p_fog_rays, const RID &p_refl, uint32_t p_ray_count) {
+void GIWorldTracer::voxel_trace(const RID &p_frame_ubo, const RID &p_probes, const RID &p_rays, const RID &p_counter, const RID &p_fog_rays, const RID &p_refl, const RID &p_ray_dirs, uint32_t p_ray_count) {
 	if (vox_res == 0) {
 		return;
 	}
@@ -398,6 +398,7 @@ void GIWorldTracer::voxel_trace(const RID &p_frame_ubo, const RID &p_probes, con
 	us.push_back(vuni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, p_counter));
 	us.push_back(vuni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, p_fog_rays));
 	us.push_back(vuni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, p_refl));
+	us.push_back(vuni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, p_ray_dirs));
 	rd->capture_timestamp("goghot_gi.vox_trace_begin");
 	const int64_t cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, vox_rays_pipeline);

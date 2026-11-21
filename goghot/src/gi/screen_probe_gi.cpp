@@ -26,6 +26,7 @@
 #include "gi/gi_hzb_down.glsl.gen.h"
 #include "gi/gi_probe_adaptive.glsl.gen.h"
 #include "gi/gi_probe_place.glsl.gen.h"
+#include "gi/gi_ray_sample.glsl.gen.h"
 #include "gi/gi_refl_resolve.glsl.gen.h"
 #include "gi/gi_refl_trace.glsl.gen.h"
 #include "gi/gi_screen_trace.glsl.gen.h"
@@ -77,12 +78,13 @@ struct FrameUBO {
 	float cache_min_cell;
 	float cache_cell_scale;
 	float cache_max_frames;
-	float pad3;
+	int32_t guide_enabled;
 	int32_t fog_grid[4];
 	float fog_origin[4];
 	int32_t fog_shift[4];
 	float fog_max_frames;
-	float pad4[3];
+	float filter_widen_frames;
+	float pad5[2];
 	int32_t refl_grid[4];
 	float refl_params[4];
 	float vox_origin[3][4];
@@ -132,7 +134,7 @@ void GoghotScreenProbeGI::_create_pipelines() {
 	if (rd == nullptr) {
 		return;
 	}
-	const char *bodies[PASS_MAX] = { GI_HZB_COPY_GLSL, GI_HZB_DOWN_GLSL, GI_PROBE_PLACE_GLSL, GI_PROBE_ADAPTIVE_GLSL,
+	const char *bodies[PASS_MAX] = { GI_HZB_COPY_GLSL, GI_HZB_DOWN_GLSL, GI_PROBE_PLACE_GLSL, GI_PROBE_ADAPTIVE_GLSL, GI_RAY_SAMPLE_GLSL,
 		GI_TRACE_GLSL, GI_GATHER_GLSL, GI_FILTER_GLSL, GI_RESOLVE_GLSL, GI_TEMPORAL_GLSL, GI_FOG_ACCUMULATE_GLSL, GI_REFL_TRACE_GLSL, GI_REFL_RESOLVE_GLSL, GI_COPY_GLSL };
 	for (int i = 0; i < PASS_MAX; i++) {
 		Ref<RDShaderSource> src;
@@ -201,7 +203,7 @@ void GoghotScreenProbeGI::_free_sized() {
 		rd->free_rid(m);
 	}
 	hzb_mips.clear();
-	RID *rids[] = { &hzb, &probes, &counter, &adaptive_map, &rays, &radiance, &filtered, &resolved, &history[0], &history[1], &aux[0], &aux[1], &moments[0], &moments[1], &prev_color, &refl_rays, &refl_history[0], &refl_history[1] };
+	RID *rids[] = { &hzb, &probes, &counter, &adaptive_map, &rays, &ray_dirs, &guide[0], &guide[1], &guide_mapped, &radiance, &filtered, &resolved, &history[0], &history[1], &aux[0], &aux[1], &moments[0], &moments[1], &prev_color, &refl_rays, &refl_history[0], &refl_history[1] };
 	for (RID *r : rids) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
@@ -290,6 +292,10 @@ void GoghotScreenProbeGI::_ensure_size(const Vector2i &p_size) {
 	int total_probes = pg.x * pg.y + max_adaptive;
 	probes = rd->storage_buffer_create(total_probes * 32);
 	rays = rd->storage_buffer_create(total_probes * 32 * 16);
+	ray_dirs = rd->storage_buffer_create(total_probes * 32 * 16);
+	guide[0] = rd->storage_buffer_create(total_probes * 10 * 16); // GUIDE_STRIDE
+	guide[1] = rd->storage_buffer_create(total_probes * 10 * 16);
+	guide_mapped = rd->storage_buffer_create(total_probes * 9 * 16); // MAPPED_STRIDE
 	radiance = rd->storage_buffer_create(total_probes * 16);
 	filtered = rd->storage_buffer_create(total_probes * 16);
 	counter = rd->storage_buffer_create(16);
@@ -425,6 +431,8 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	f.response_sigma = response_sigma;
 	f.response_min_frames = float(MAX(response_min_frames, 1));
 	f.jitter = jitter_probes ? 1 : 0;
+	f.guide_enabled = guide_rays ? 1 : 0;
+	f.filter_widen_frames = float(MAX(filter_widen_frames, 0));
 	{
 		std::lock_guard<std::mutex> lock(scene_mutex);
 		if (pending_scene) {
@@ -554,6 +562,15 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(5, adaptive_map));
 		_dispatch(cl, PASS_PROBE_ADAPTIVE, u, (adaptive_grid.x + 7) / 8, (adaptive_grid.y + 7) / 8);
 	}
+	{ // Ray directions (lighting importance sampling from the previous frame's probes)
+		TypedArray<RDUniform> u;
+		u.push_back(buf(1, probes));
+		u.push_back(buf(2, counter));
+		u.push_back(buf(3, guide[ping ^ 1]));
+		u.push_back(buf(4, guide_mapped));
+		u.push_back(buf(5, ray_dirs));
+		_dispatch(cl, PASS_RAY_SAMPLE, u, total_probes, 1);
+	}
 	{ // Trace
 		TypedArray<RDUniform> u;
 		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, nearest_sampler, hzb));
@@ -561,6 +578,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(3, probes));
 		u.push_back(buf(4, counter));
 		u.push_back(buf(5, rays));
+		u.push_back(buf(6, ray_dirs));
 		_dispatch(cl, PASS_TRACE, u, total_probes, 1);
 	}
 	if (reflections) { // Reflection rays (half resolution), screen trace
@@ -579,9 +597,9 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		const uint32_t launch = uint32_t(total_probes) * 32u + fog_ray_total + refl_ray_count;
 		if (active_tier == TRACER_B) {
 			world.voxel_update(frame_ubo);
-			world.voxel_trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, launch);
+			world.voxel_trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, launch);
 		} else {
-			world.trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, launch);
+			world.trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, launch);
 		}
 	}
 	rd->capture_timestamp("goghot_gather");
@@ -591,6 +609,10 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(1, counter));
 		u.push_back(buf(2, rays));
 		u.push_back(buf(3, radiance));
+		u.push_back(buf(4, probes));
+		u.push_back(buf(5, ray_dirs));
+		u.push_back(buf(6, guide_mapped));
+		u.push_back(buf(7, guide[ping]));
 		_dispatch(cl2, PASS_GATHER, u, (total_probes + 63) / 64, 1);
 	}
 	{ // Probe filter
@@ -599,6 +621,8 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(2, counter));
 		u.push_back(buf(3, radiance));
 		u.push_back(buf(4, filtered));
+		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, nearest_sampler, history[ping ^ 1]));
+		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, nearest_sampler, aux[ping ^ 1]));
 		_dispatch(cl2, PASS_FILTER, u, (total_probes + 63) / 64, 1);
 	}
 	{ // Resolve
@@ -812,6 +836,8 @@ void GoghotScreenProbeGI::_bind_methods() {
 	GOGHOT_BIND(Variant::FLOAT, response_sigma, PROPERTY_HINT_RANGE, "0,8,0.05")
 	GOGHOT_BIND(Variant::INT, response_min_frames, PROPERTY_HINT_RANGE, "1,64,1")
 	GOGHOT_BIND(Variant::BOOL, jitter_probes, PROPERTY_HINT_NONE, "")
+	GOGHOT_BIND(Variant::BOOL, guide_rays, PROPERTY_HINT_NONE, "")
+	GOGHOT_BIND(Variant::INT, filter_widen_frames, PROPERTY_HINT_RANGE, "0,48,1")
 	GOGHOT_BIND(Variant::COLOR, sky_color, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::FLOAT, sky_energy, PROPERTY_HINT_RANGE, "0,16,0.01")
 	GOGHOT_BIND(Variant::PACKED_COLOR_ARRAY, sky_sh, PROPERTY_HINT_NONE, "")

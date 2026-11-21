@@ -38,6 +38,7 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 		PASS_HZB_DOWN,
 		PASS_PROBE_PLACE,
 		PASS_PROBE_ADAPTIVE,
+		PASS_RAY_SAMPLE,
 		PASS_TRACE,
 		PASS_GATHER,
 		PASS_FILTER,
@@ -62,6 +63,10 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	float response_sigma = 4.0f; // per-channel max deviation; 3 triggers on noise in colored light
 	int response_min_frames = 8;
 	bool jitter_probes = false; // measured: jitter adds flicker and does not improve accuracy
+	// Lighting importance sampling of probe rays from the previous frame's probe (gi_ray_sample.glsl).
+	bool guide_rays = true;
+	// The probe filter grows from 3x3 to 5x5 where the pixel history is shorter than this (0 = off).
+	int filter_widen_frames = 8;
 	godot::Color sky_color = godot::Color(0, 0, 0);
 	float sky_energy = 1.0f;
 	godot::PackedColorArray sky_sh;
@@ -104,6 +109,7 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	godot::RID hzb;
 	godot::Vector<godot::RID> hzb_mips;
 	godot::RID probes, counter, adaptive_map, rays, radiance, filtered;
+	godot::RID ray_dirs, guide[2], guide_mapped; // see gi_ray_sample.glsl
 	godot::RID resolved;
 	godot::RID history[2], aux[2], moments[2];
 	godot::RID refl_rays, refl_history[2];
@@ -179,6 +185,8 @@ public:
 	GOGHOT_PROP(float, response_sigma)
 	GOGHOT_PROP(int, response_min_frames)
 	GOGHOT_PROP(bool, jitter_probes)
+	GOGHOT_PROP(bool, guide_rays)
+	GOGHOT_PROP(int, filter_widen_frames)
 	GOGHOT_PROP(godot::Color, sky_color)
 	GOGHOT_PROP(float, sky_energy)
 	GOGHOT_PROP(godot::PackedColorArray, sky_sh)
