@@ -43,7 +43,7 @@ layout(set = 0, binding = 0, std140) uniform Frame {
 	ivec4 fog_shift; // xyz: voxel offset of this volume in the previous one
 	float fog_max_frames;
 	float filter_widen_frames; // probe filter grows to 5x5 where the pixel history is shorter (0 = off)
-	float pad5;
+	int directional; // directional probes: L1 SH per probe, evaluated per pixel normal in the resolve
 	float pad6;
 	ivec4 refl_grid; // xy: half resolution size, z: enabled, w: launch index where reflection rays start
 	vec4 refl_params; // x: max traced roughness, y/z: history frames at roughness 0 / max, w: normal power
@@ -157,6 +157,32 @@ uint guide_bin(vec3 d, vec3 nw, vec3 t, vec3 b) {
 	uint ix = min(uint(ux * 4.0), 3u);
 	uint iy = min(uint(uy * 8.0), 7u);
 	return ix + 4u * iy;
+}
+
+// Directional probes. Besides its irradiance at its own normal (radiance[], unbiased), each probe keeps an
+// L1 spherical harmonic fit of the light arriving over its hemisphere (view space; 3 vec4 per probe, one
+// per colour channel: x = band 0, yzw = band 1 along view x, y, z). The resolve scales a probe's value by
+// sh_irradiance(pixel normal) / sh_irradiance(probe normal), so a pixel whose normal differs from the
+// probe's (normal maps, curved surfaces, corners) gets the directional change while the probe's own
+// normal keeps the exact value. SH from hemisphere rays: radiance / pdf with the probe-normal cosine
+// clamped (grazing rays would otherwise dominate the variance), a small bias in exchange for stability.
+const uint SH_STRIDE = 3u;
+const float SH_Y0 = 0.282095;
+const float SH_Y1 = 0.488603;
+
+// Cosine-convolved (irradiance) evaluation of one channel's L1 coefficients for normal n.
+float sh_irradiance(vec4 c, vec3 n) {
+	return 0.886227 * c.x + 1.023327 * dot(c.yzw, n); // pi * Y0, (2 pi / 3) * Y1
+}
+
+vec3 sh_directional_ratio(vec4 r, vec4 g, vec4 b, vec3 n_probe, vec3 n) {
+	vec3 at_probe = vec3(sh_irradiance(r, n_probe), sh_irradiance(g, n_probe), sh_irradiance(b, n_probe));
+	vec3 at_pixel = vec3(sh_irradiance(r, n), sh_irradiance(g, n), sh_irradiance(b, n));
+	vec3 ratio;
+	for (int c = 0; c < 3; c++) {
+		ratio[c] = at_probe[c] > 1e-6 ? clamp(max(at_pixel[c], 0.0) / at_probe[c], 0.25, 4.0) : 1.0;
+	}
+	return ratio;
 }
 
 vec3 probe_ray_origin(Probe pr) {

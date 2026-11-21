@@ -8,6 +8,7 @@ layout(set = 0, binding = 3, std430) restrict readonly buffer Probes { Probe pro
 layout(set = 0, binding = 4, std430) restrict readonly buffer Filtered { vec4 filtered[]; };
 layout(set = 0, binding = 5, std430) restrict readonly buffer AdaptiveMap { int adaptive_map[]; };
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D resolved;
+layout(set = 0, binding = 7, std430) restrict readonly buffer SHFiltered { vec4 sh_filtered[]; };
 
 void accumulate(uint j, vec3 p, vec3 n, float w_extra, bool use_normal, inout vec4 sum) {
 	Probe q = probes[j];
@@ -19,7 +20,11 @@ void accumulate(uint j, vec3 p, vec3 n, float w_extra, bool use_normal, inout ve
 	if (use_normal) {
 		w *= normal_weight(n, q.normal.xyz);
 	}
-	sum += vec4(r.rgb, 1.0) * w;
+	vec3 rv = r.rgb;
+	if (fr.directional != 0) {
+		rv *= sh_directional_ratio(sh_filtered[j * SH_STRIDE + 0u], sh_filtered[j * SH_STRIDE + 1u], sh_filtered[j * SH_STRIDE + 2u], q.normal.xyz, n);
+	}
+	sum += vec4(rv, 1.0) * w;
 }
 
 void main() {

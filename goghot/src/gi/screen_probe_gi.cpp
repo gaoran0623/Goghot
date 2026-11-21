@@ -84,7 +84,8 @@ struct FrameUBO {
 	int32_t fog_shift[4];
 	float fog_max_frames;
 	float filter_widen_frames;
-	float pad5[2];
+	int32_t directional;
+	float pad6;
 	int32_t refl_grid[4];
 	float refl_params[4];
 	float vox_origin[3][4];
@@ -203,7 +204,7 @@ void GoghotScreenProbeGI::_free_sized() {
 		rd->free_rid(m);
 	}
 	hzb_mips.clear();
-	RID *rids[] = { &hzb, &probes, &counter, &adaptive_map, &rays, &ray_dirs, &guide[0], &guide[1], &guide_mapped, &radiance, &filtered, &resolved, &history[0], &history[1], &aux[0], &aux[1], &moments[0], &moments[1], &prev_color, &refl_rays, &refl_history[0], &refl_history[1] };
+	RID *rids[] = { &hzb, &probes, &counter, &adaptive_map, &rays, &ray_dirs, &guide[0], &guide[1], &guide_mapped, &radiance, &filtered, &sh, &sh_filtered, &resolved, &history[0], &history[1], &aux[0], &aux[1], &moments[0], &moments[1], &prev_color, &refl_rays, &refl_history[0], &refl_history[1] };
 	for (RID *r : rids) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
@@ -298,6 +299,8 @@ void GoghotScreenProbeGI::_ensure_size(const Vector2i &p_size) {
 	guide_mapped = rd->storage_buffer_create(total_probes * 9 * 16); // MAPPED_STRIDE
 	radiance = rd->storage_buffer_create(total_probes * 16);
 	filtered = rd->storage_buffer_create(total_probes * 16);
+	sh = rd->storage_buffer_create(total_probes * 3 * 16); // SH_STRIDE
+	sh_filtered = rd->storage_buffer_create(total_probes * 3 * 16);
 	counter = rd->storage_buffer_create(16);
 	adaptive_map = rd->storage_buffer_create(ag.x * ag.y * 4);
 	resolved = _tex(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, size, 1, storage_sample);
@@ -433,6 +436,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	f.jitter = jitter_probes ? 1 : 0;
 	f.guide_enabled = guide_rays ? 1 : 0;
 	f.filter_widen_frames = float(MAX(filter_widen_frames, 0));
+	f.directional = directional_probes ? 1 : 0;
 	{
 		std::lock_guard<std::mutex> lock(scene_mutex);
 		if (pending_scene) {
@@ -613,6 +617,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(5, ray_dirs));
 		u.push_back(buf(6, guide_mapped));
 		u.push_back(buf(7, guide[ping]));
+		u.push_back(buf(8, sh));
 		_dispatch(cl2, PASS_GATHER, u, (total_probes + 63) / 64, 1);
 	}
 	{ // Probe filter
@@ -623,6 +628,8 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(4, filtered));
 		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, nearest_sampler, history[ping ^ 1]));
 		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, nearest_sampler, aux[ping ^ 1]));
+		u.push_back(buf(7, sh));
+		u.push_back(buf(8, sh_filtered));
 		_dispatch(cl2, PASS_FILTER, u, (total_probes + 63) / 64, 1);
 	}
 	{ // Resolve
@@ -633,6 +640,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(4, filtered));
 		u.push_back(buf(5, adaptive_map));
 		u.push_back(img(6, resolved));
+		u.push_back(buf(7, sh_filtered));
 		_dispatch(cl2, PASS_RESOLVE, u, groups8.x, groups8.y);
 	}
 	{ // Temporal + output
@@ -838,6 +846,7 @@ void GoghotScreenProbeGI::_bind_methods() {
 	GOGHOT_BIND(Variant::BOOL, jitter_probes, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::BOOL, guide_rays, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::INT, filter_widen_frames, PROPERTY_HINT_RANGE, "0,48,1")
+	GOGHOT_BIND(Variant::BOOL, directional_probes, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::COLOR, sky_color, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::FLOAT, sky_energy, PROPERTY_HINT_RANGE, "0,16,0.01")
 	GOGHOT_BIND(Variant::PACKED_COLOR_ARRAY, sky_sh, PROPERTY_HINT_NONE, "")

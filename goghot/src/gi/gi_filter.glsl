@@ -9,6 +9,8 @@ layout(set = 0, binding = 3, std430) restrict readonly buffer Radiance { vec4 ra
 layout(set = 0, binding = 4, std430) restrict writeonly buffer Filtered { vec4 filtered[]; };
 layout(set = 0, binding = 5) uniform sampler2D history_prev; // rgb, a = count (gi_temporal.glsl)
 layout(set = 0, binding = 6) uniform sampler2D aux_prev; // view normal, linear depth
+layout(set = 0, binding = 7, std430) restrict readonly buffer SH { vec4 sh[]; };
+layout(set = 0, binding = 8, std430) restrict writeonly buffer SHFiltered { vec4 sh_filtered[]; };
 
 // History length the temporal pass will find for this probe's surface (0 when it has none).
 float history_frames(Probe pr) {
@@ -42,12 +44,19 @@ void main() {
 	vec4 self = radiance[i];
 	if (pr.pos.w < 0.5 || fr.debug_mode == 2) {
 		filtered[i] = self;
+		for (uint c = 0u; c < SH_STRIDE; c++) {
+			sh_filtered[i * SH_STRIDE + c] = sh[i * SH_STRIDE + c];
+		}
 		return;
 	}
 	int pix_index = int(pr.normal.w);
 	ivec2 pix = ivec2(pix_index % fr.size.x, pix_index / fr.size.x);
 	ivec2 tile = min(pix / fr.spacing, fr.probe_grid - 1);
 	vec4 sum = vec4(self.rgb, 1.0) * self.w;
+	vec4 sh_sum[3];
+	for (uint c = 0u; c < SH_STRIDE; c++) {
+		sh_sum[c] = sh[i * SH_STRIDE + c] * self.w;
+	}
 	int radius = (fr.filter_widen_frames > 0.0 && history_frames(pr) < fr.filter_widen_frames) ? 2 : 1;
 	for (int y = -radius; y <= radius; y++) {
 		for (int x = -radius; x <= radius; x++) {
@@ -66,8 +75,17 @@ void main() {
 			}
 			float w = plane_weight(pr.pos.xyz, pr.normal.xyz, q.pos.xyz) * normal_weight(pr.normal.xyz, q.normal.xyz);
 			w *= max(abs(x), abs(y)) > 1 ? 0.5 : 1.0;
-			sum += vec4(r.rgb, 1.0) * w;
+			vec4 qr = sh[j * SH_STRIDE + 0u], qg = sh[j * SH_STRIDE + 1u], qb = sh[j * SH_STRIDE + 2u];
+			// Directional: the neighbour's value carried over to this probe's normal.
+			vec3 rv = fr.directional != 0 ? r.rgb * sh_directional_ratio(qr, qg, qb, q.normal.xyz, pr.normal.xyz) : r.rgb;
+			sum += vec4(rv, 1.0) * w;
+			sh_sum[0] += qr * w;
+			sh_sum[1] += qg * w;
+			sh_sum[2] += qb * w;
 		}
 	}
 	filtered[i] = sum.w > 0.0 ? vec4(sum.rgb / sum.w, 1.0) : self;
+	for (uint c = 0u; c < SH_STRIDE; c++) {
+		sh_filtered[i * SH_STRIDE + c] = sum.w > 0.0 ? sh_sum[c] / sum.w : sh[i * SH_STRIDE + c];
+	}
 }

@@ -11,6 +11,7 @@ layout(set = 0, binding = 4, std430) restrict readonly buffer Probes { Probe pro
 layout(set = 0, binding = 5, std430) restrict readonly buffer RayDirs { vec4 ray_dirs[]; };
 layout(set = 0, binding = 6, std430) restrict readonly buffer Mapped { vec4 mapped[]; };
 layout(set = 0, binding = 7, std430) restrict writeonly buffer GuideCur { vec4 guide_cur[]; };
+layout(set = 0, binding = 8, std430) restrict writeonly buffer SH { vec4 sh[]; }; // SH_STRIDE per probe
 
 void main() {
 	uint i = gl_GlobalInvocationID.x;
@@ -31,6 +32,7 @@ void main() {
 	}
 	vec3 sum = vec3(0.0);
 	float n = 0.0;
+	vec4 sh_r = vec4(0.0), sh_g = vec4(0.0), sh_b = vec4(0.0);
 	for (uint k = 0u; k < 32u; k++) {
 		vec4 r = rays[i * 32u + k];
 		if (r.w < 0.0) {
@@ -40,6 +42,12 @@ void main() {
 		vec3 L = r.w > 0.0 ? r.rgb : fr.sky.rgb;
 		sum += L * max(rd.w, 0.0);
 		n += 1.0;
+		// SH projection: L * Y / pdf, pdf = cos / pi / mixture weight.
+		float cos_p = max(dot(rd.xyz, pr.normal.xyz), 0.2);
+		vec4 y = vec4(SH_Y0, SH_Y1 * rd.xyz) * (PI * max(rd.w, 0.0) / cos_p);
+		sh_r += L.r * y;
+		sh_g += L.g * y;
+		sh_b += L.b * y;
 		float lum = dot(L, vec3(0.2126, 0.7152, 0.0722));
 		lum = (isnan(lum) || isinf(lum)) ? 0.0 : max(lum, 0.0);
 		uint c = guide_bin(normalize(v2w * rd.xyz), nw, t, b);
@@ -47,6 +55,10 @@ void main() {
 		bin_count[c] += 1.0;
 	}
 	radiance[i] = n > 0.0 ? vec4(sum / n, 1.0) : vec4(0.0);
+	float inv_n = n > 0.0 ? 1.0 / n : 0.0;
+	sh[i * SH_STRIDE + 0u] = sh_r * inv_n;
+	sh[i * SH_STRIDE + 1u] = sh_g * inv_n;
+	sh[i * SH_STRIDE + 2u] = sh_b * inv_n;
 
 	bool prev_valid = mapped[i * MAPPED_STRIDE + 8u].y > 0.5;
 	float total_sum = 0.0;

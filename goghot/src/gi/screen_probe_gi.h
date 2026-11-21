@@ -67,6 +67,8 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	bool guide_rays = true;
 	// The probe filter grows from 3x3 to 5x5 where the pixel history is shorter than this (0 = off).
 	int filter_widen_frames = 8;
+	// Directional probes: per-probe L1 SH, evaluated with each pixel's normal (gi_common.glsl).
+	bool directional_probes = true;
 	godot::Color sky_color = godot::Color(0, 0, 0);
 	float sky_energy = 1.0f;
 	godot::PackedColorArray sky_sh;
@@ -110,6 +112,7 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	godot::Vector<godot::RID> hzb_mips;
 	godot::RID probes, counter, adaptive_map, rays, radiance, filtered;
 	godot::RID ray_dirs, guide[2], guide_mapped; // see gi_ray_sample.glsl
+	godot::RID sh, sh_filtered; // directional probes (SH_STRIDE vec4 per probe)
 	godot::RID resolved;
 	godot::RID history[2], aux[2], moments[2];
 	godot::RID refl_rays, refl_history[2];
@@ -187,6 +190,7 @@ public:
 	GOGHOT_PROP(bool, jitter_probes)
 	GOGHOT_PROP(bool, guide_rays)
 	GOGHOT_PROP(int, filter_widen_frames)
+	GOGHOT_PROP(bool, directional_probes)
 	GOGHOT_PROP(godot::Color, sky_color)
 	GOGHOT_PROP(float, sky_energy)
 	GOGHOT_PROP(godot::PackedColorArray, sky_sh)
