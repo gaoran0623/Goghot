@@ -527,7 +527,17 @@ void GIWorldTracer::_update_deformed(const GISceneSnapshot &p_snap, bool p_rt) {
 			all_valid = all_valid && src[s].is_valid();
 		}
 		if (!all_valid) {
-			continue; // not deformed on the GPU yet: the static BLAS is used this frame
+			// Not deformed on the GPU yet, or the instance / its deformed buffers are gone (equipment
+			// swapped, mesh instance freed): RD frees the BLASes built over those buffers with them, so
+			// the RIDs kept here are dangling. Drop them, or the TLAS keeps referencing a freed BLAS
+			// ("blas is null" every frame and no GI trace at all). The static BLAS is used meanwhile.
+			d.blas = RID();
+			d.sources.clear();
+			for (int k = 0; k < 2; k++) {
+				d.slot_blas[k] = RID();
+				d.slot_src[k].clear();
+			}
+			continue;
 		}
 		d.triangles = uint32_t(m.indices.size() / 3);
 		bool build = true;

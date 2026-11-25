@@ -142,6 +142,13 @@ protected:
 		godot::PackedFloat32Array buffer;
 		int count = -1;
 		uint64_t frame = 0;
+		bool read = false;
+		// get_buffer() had to read the data back from the GPU (the MultiMesh has no CPU copy, e.g.
+		// loaded from disk and never edited per instance): that read stalls until the GPU finishes
+		// the frame (~one frame time), so such MultiMeshes are not refreshed periodically, only when
+		// their instance count changes or the engine feed reports the node changed. MultiMeshes edited
+		// with set_instance_* keep a CPU copy (cheap read) and keep the periodic refresh.
+		bool stalls = false;
 	};
 	std::unordered_map<uint64_t, MMCache> mm_cache;
 	// MultiMeshes with many instances (grass, debris) are merged into one static mesh in the
@@ -222,6 +229,7 @@ protected:
 	bool feed_active = false;
 	std::unordered_map<uint64_t, FeedPrev> feed_prev; // RS instance id
 	std::unordered_set<uint64_t> feed_dirty; // node ids to re-read this update
+	bool collect_force_mm_refresh = false; // set while reading a node the engine feed reported as changed
 	std::unordered_map<uint64_t, FeedMove> feed_moves; // node id -> new transform of its instance
 	uint64_t feed_records = 0; // last update (stats)
 	void _poll_feed(godot::Node *p_root);

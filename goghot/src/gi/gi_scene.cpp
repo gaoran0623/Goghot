@@ -53,6 +53,18 @@ static constexpr uint64_t MM_AGGREGATE_MAX_TRIS = 8000000; // ... unless the mer
 
 namespace goghot {
 
+// Stagger key for the per-node refresh / slice periods. The raw instance id must not be used
+// directly: instancing the same scene many times allocates a fixed number of objects per copy,
+// so ids of e.g. every grass chunk's ground mesh can share one residue mod 16 and all their
+// re-reads land in the same frame (517 meshes -> a ~20 ms hitch every 16 frames). Mix the id
+// first (splitmix64 finalizer) so the residues are uniform.
+static inline uint64_t _stagger_key(uint64_t p_id) {
+	uint64_t z = p_id + 0x9E3779B97F4A7C15ull;
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+	return z ^ (z >> 31);
+}
+
 std::shared_ptr<const GIMeshCPU> GoghotGIScene::_get_mesh(const Ref<Resource> &p_res) {
 	Ref<Mesh> mesh = p_res;
 	if (mesh.is_null()) {
@@ -351,7 +363,7 @@ bool GoghotGIScene::_is_relevant(Node *p_node) {
 }
 
 bool GoghotGIScene::_refresh_due(uint64_t p_id) const {
-	return (update_frame + p_id) % NODE_REFRESH_FRAMES == 0;
+	return (update_frame + _stagger_key(p_id)) % NODE_REFRESH_FRAMES == 0;
 }
 
 void GoghotGIScene::_on_node_removed(Node *p_node) {
@@ -474,10 +486,24 @@ bool GoghotGIScene::_collect_node(Node *p_node, GISceneSnapshot &r_snap, std::un
 			// RenderingServer buffer: 12 floats per instance, then optional color / custom data).
 			const int count = mm->get_visible_instance_count() < 0 ? mm->get_instance_count() : mm->get_visible_instance_count();
 			MMCache &mc = mm_cache[mm->get_rid().get_id()];
-			if (mc.count != count || update_frame - mc.frame >= MM_REFRESH_FRAMES || mc.buffer.is_empty()) {
+			const bool periodic = !mc.stalls && update_frame - mc.frame >= MM_REFRESH_FRAMES;
+			if (!mc.read || mc.count != count || periodic || collect_force_mm_refresh) {
+				if ((!mc.read || mc.count != count) && mm->get_instance_count() > 0) {
+					// A MultiMesh filled with set_buffer (e.g. loaded from a scene) keeps its data only on
+					// the GPU, so get_buffer() is a GPU readback that waits for all queued GPU work: the
+					// main thread then stalls for about a whole GPU frame on every read. Reading one
+					// instance makes the engine keep a CPU copy (_multimesh_make_local, one readback for
+					// the MultiMesh's lifetime, later set_buffer calls update it too); every later
+					// get_buffer() then copies from it. Without this, a forest of a few thousand
+					// MultiMeshes re-read every MM_REFRESH_FRAMES stalled ~every frame (25 ms -> 3 ms).
+					(void)RenderingServer::get_singleton()->multimesh_instance_get_transform(mm->get_rid(), 0);
+				}
+				const uint64_t bt0 = Time::get_singleton()->get_ticks_usec();
 				mc.buffer = mm->get_buffer();
+				mc.stalls = Time::get_singleton()->get_ticks_usec() - bt0 > 1000; // > 1 ms: a GPU readback
 				mc.count = count;
 				mc.frame = update_frame;
+				mc.read = true;
 			}
 			const PackedFloat32Array &buf = mc.buffer;
 			const int stride = 12 + (mm->is_using_colors() ? 4 : 0) + (mm->is_using_custom_data() ? 4 : 0);
@@ -788,7 +814,7 @@ void GoghotGIScene::update_now() {
 				continue;
 			}
 			NodeOut &o = node_out[id];
-			const bool slice_due = (update_frame + id) % (feed_active ? FEED_SLICE_FRAMES : NODE_SLICE_FRAMES) == 0;
+			const bool slice_due = (update_frame + _stagger_key(id)) % (feed_active ? FEED_SLICE_FRAMES : NODE_SLICE_FRAMES) == 0;
 			bool read = !o.valid || o.always || o.hot > 0 || slice_due;
 			const FeedMove *move = nullptr;
 			if (feed_active && o.valid) {
@@ -852,7 +878,9 @@ void GoghotGIScene::update_now() {
 				tmp.instances.clear();
 				tmp.lights.clear();
 				scratch_index.clear();
+				collect_force_mm_refresh = feed_active && feed_dirty.count(id) > 0;
 				_collect_node(n, tmp, scratch_index);
+				collect_force_mm_refresh = false;
 				o.instances.clear();
 				o.meshes = tmp.meshes;
 				o.always = !tmp.lights.empty();
