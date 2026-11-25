@@ -170,6 +170,23 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 
 #CODE : LIGHT
 
+#ifdef LIGHT_TRANSMITTANCE_USED
+	// Goghot: transmittance (SSS_TRANSMITTANCE_*) also for materials with a custom light().
+	// Upstream only adds it in the built-in branch below, so a light() shader that wrote
+	// SSS_TRANSMITTANCE_DEPTH paid for the extra shadow lookup but never got the light.
+	// Same term as the built-in path: transmittance_color.a already carries the distance
+	// attenuation and transmittance_z the thickness, so it is independent of ATTENUATION.
+	// (Area lights compute transmittance_z only in their built-in branch; not covered here.)
+	{
+		half NdotL_tr = min(A + dot(N, L), half(1.0));
+#ifdef SSS_MODE_SKIN
+		diffuse_light_highp += vec3(SSS_skin(NdotL_tr, transmittance_depth, transmittance_z, transmittance_boost, transmittance_color, light_color));
+#else
+		diffuse_light_highp += vec3(SSS(NdotL_tr, transmittance_depth, transmittance_z, transmittance_boost, transmittance_color, light_color));
+#endif
+	}
+#endif //LIGHT_TRANSMITTANCE_USED
+
 	alpha = half(alpha_highp);
 	diffuse_light = hvec3(diffuse_light_highp);
 	specular_light = hvec3(specular_light_highp);
