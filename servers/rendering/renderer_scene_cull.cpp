@@ -1681,7 +1681,9 @@ void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, c
 
 RID RendererSceneCull::instance_surface_get_vertex_buffer_rd_rid(RID p_instance, int p_surface) const {
 	const Instance *instance = instance_owner.get_or_null(p_instance);
-	ERR_FAIL_NULL_V(instance, RID());
+	if (instance == nullptr) {
+		return RID(); // freed since the caller's snapshot (e.g. equipment swapped): expected, not an error
+	}
 	if (instance->base_type != RSE::INSTANCE_MESH) {
 		return RID();
 	}
