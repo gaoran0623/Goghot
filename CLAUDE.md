@@ -30,6 +30,7 @@
   8. 应用图标与启动画面换成 Goghot 图标（`platform/windows/godot*.ico`、`main/app_icon.png`、`main/splash.png`；源图 `goghot/docs/goghot_icon.png`；2026-11-20 / 11-22 用户要求）
   9. CompositorEffect 可在额外阶段被回调（`extra_callback_types`）：直方图曝光在透明物体（Label3D、粒子、玻璃）之前测光、之后套用（2026-11-21 用户同意）
   10. 自定义 `light()` 的材质也加上 SSS 透射光（`scene_forward_lights_inc.glsl`；上游只在内置光照分支加，自定义 light() 写了 SSS_TRANSMITTANCE_DEPTH 却拿不到透射光；不属于 GI，2026-11-25 用户同意）
+  11. Skin 绑定与 Skeleton3D 骨骼对不上（"Skin bind #N contains named bind ..." 等三条）从 ERR_PRINT 降为 print_verbose，不再刷屏（`scene/3d/skeleton_3d.cpp`；不属于 GI，2026-11-26 用户要求）
 - **主体全部放在 GDExtension**（仓库根目录 `goghot/`）：探针、追踪、缓存、降噪、曝光。
 - commit 前缀：引擎补丁用 `[engine]`，扩展用 `[goghot]`，二者不混在同一个 commit。
 - 不向上游提交 PR（Godot 不接受 AI 生成代码）。
