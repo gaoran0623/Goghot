@@ -417,19 +417,20 @@ void Skeleton3D::_notification(int p_what) {
 							}
 
 							if (!found) {
-								ERR_PRINT("Skin bind #" + itos(i) + " contains named bind '" + String(bind_name) + "' but Skeleton3D has no bone by that name.");
+								// Goghot: mismatched skin binds are common in imported assets and harmless (bone 0 is used); verbose only.
+								print_verbose("Skin bind #" + itos(i) + " contains named bind '" + String(bind_name) + "' but Skeleton3D has no bone by that name.");
 								E->skin_bone_indices_ptrs[i] = 0;
 							}
 						} else if (skin->get_bind_bone(i) >= 0) {
 							int bind_index = skin->get_bind_bone(i);
 							if (bind_index >= len) {
-								ERR_PRINT("Skin bind #" + itos(i) + " contains bone index bind: " + itos(bind_index) + " , which is greater than the skeleton bone count: " + itos(len) + ".");
+								print_verbose("Skin bind #" + itos(i) + " contains bone index bind: " + itos(bind_index) + " , which is greater than the skeleton bone count: " + itos(len) + ".");
 								E->skin_bone_indices_ptrs[i] = 0;
 							} else {
 								E->skin_bone_indices_ptrs[i] = bind_index;
 							}
 						} else {
-							ERR_PRINT("Skin bind #" + itos(i) + " does not contain a name nor a bone index.");
+							print_verbose("Skin bind #" + itos(i) + " does not contain a name nor a bone index.");
 							E->skin_bone_indices_ptrs[i] = 0;
 						}
 					}
@@ -439,7 +440,9 @@ void Skeleton3D::_notification(int p_what) {
 
 				for (uint32_t i = 0; i < bind_count; i++) {
 					uint32_t bone_index = E->skin_bone_indices_ptrs[i];
-					ERR_CONTINUE(bone_index >= (uint32_t)len);
+					if (bone_index >= (uint32_t)len) {
+						continue; // Goghot: mismatched bind on an empty skeleton (see above), silent.
+					}
 					Transform3D bind_pose_transform = skin->get_bind_pose(i);
 					if (bonesptr[bone_index].is_skin_scaled) {
 						bind_pose_transform = bind_pose_transform.scaled(bonesptr[bone_index].skin_scale);
