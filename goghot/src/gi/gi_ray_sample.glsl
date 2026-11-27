@@ -11,11 +11,11 @@ layout(set = 0, binding = 3, std430) restrict readonly buffer GuidePrev { vec4 g
 layout(set = 0, binding = 4, std430) restrict writeonly buffer Mapped { vec4 mapped[]; };
 layout(set = 0, binding = 5, std430) restrict writeonly buffer RayDirs { vec4 ray_dirs[]; };
 
-shared float s_bin[32];
-shared float s_cdf[32];
+const uint BINS_PER_LANE = GUIDE_BINS / 32u;
+shared float s_bin[GUIDE_BINS];
+shared float s_cdf[GUIDE_BINS];
 shared uint s_nb[9];
 shared float s_nsum[9];
-shared float s_own[32];
 shared float s_valid_sum;
 shared float s_floor;
 
@@ -45,12 +45,12 @@ void main() {
 					ivec2 tile = ivec2(puv * vec2(fr.size)) / fr.spacing + ivec2(int(lane % 3u) - 1, int(lane / 3u) - 1);
 					if (all(greaterThanEqual(tile, ivec2(0))) && all(lessThan(tile, fr.probe_grid))) {
 						uint j = uint(tile.x + tile.y * fr.probe_grid.x);
-						vec4 gn = guide_prev[j * GUIDE_STRIDE + 8u];
-						vec4 gp = guide_prev[j * GUIDE_STRIDE + 9u];
+						vec4 gn = guide_prev[j * GUIDE_STRIDE + GUIDE_VEC4];
+						vec4 gp = guide_prev[j * GUIDE_STRIDE + GUIDE_VEC4 + 1u];
 						float tol = (0.05 + 0.03 * max(-pr.pos.z, fr.near)) * (lane == 4u ? 1.0 : 2.0);
 						if (gn.w > 0.5 && dot(gn.xyz, nw) > 0.9 && abs(dot(gp.xyz - pw, nw)) < tol) {
 							float sum = 0.0;
-							for (uint k = 0u; k < 8u; k++) {
+							for (uint k = 0u; k < GUIDE_VEC4; k++) {
 								vec4 g = guide_prev[j * GUIDE_STRIDE + k];
 								sum += g.x + g.y + g.z + g.w;
 							}
@@ -66,28 +66,37 @@ void main() {
 	}
 	barrier();
 	bool valid = false;
-	float pooled = 0.0;
 	for (uint m = 0u; m < 9u; m++) {
-		if (s_nb[m] != 0u) {
-			valid = true;
-			uint j = s_nb[m] - 1u;
-			pooled += (m == 4u ? 2.0 : 1.0) * guide_prev[j * GUIDE_STRIDE + lane / 4u][lane % 4u] / s_nsum[m];
-		}
+		valid = valid || s_nb[m] != 0u;
 	}
-	s_bin[lane] = valid ? pooled : 1.0;
-	// The centre probe's own bins (unpooled) feed the gather pass's temporal blend.
-	float own = s_nb[4] != 0u ? guide_prev[(s_nb[4] - 1u) * GUIDE_STRIDE + lane / 4u][lane % 4u] : 0.0;
-	s_own[lane] = own;
+	for (uint e = 0u; e < BINS_PER_LANE; e++) {
+		uint c = lane * BINS_PER_LANE + e;
+		float pooled = 0.0;
+		for (uint m = 0u; m < 9u; m++) {
+			if (s_nb[m] != 0u) {
+				uint j = s_nb[m] - 1u;
+				pooled += (m == 4u ? 2.0 : 1.0) * guide_prev[j * GUIDE_STRIDE + c / 4u][c % 4u] / s_nsum[m];
+			}
+		}
+		s_bin[c] = valid ? pooled : 1.0;
+	}
+	// Mapped guide: the centre probe's own bins (unpooled, previous luminance per bin) for the gather
+	// pass to blend into the new guide.
+	if (lane < GUIDE_VEC4) {
+		mapped[probe_index * MAPPED_STRIDE + lane] = s_nb[4] != 0u ? guide_prev[(s_nb[4] - 1u) * GUIDE_STRIDE + lane] : vec4(0.0);
+	} else if (lane == GUIDE_VEC4) {
+		mapped[probe_index * MAPPED_STRIDE + GUIDE_VEC4] = vec4(0.0, s_nb[4] != 0u ? 1.0 : 0.0, 0.0, 0.0);
+	}
 	barrier();
 	if (lane == 0u) {
 		float sum = 0.0;
-		for (uint k = 0u; k < 32u; k++) {
+		for (uint k = 0u; k < GUIDE_BINS; k++) {
 			sum += s_bin[k];
 		}
 		// Floor: every bin keeps at least 20% of the mean, so the guide can never starve a direction.
-		float fl = 0.2 * sum / 32.0 + 1e-8;
+		float fl = 0.2 * sum / float(GUIDE_BINS) + 1e-8;
 		float acc = 0.0;
-		for (uint k = 0u; k < 32u; k++) {
+		for (uint k = 0u; k < GUIDE_BINS; k++) {
 			acc += s_bin[k] + fl;
 			s_cdf[k] = acc;
 		}
@@ -95,12 +104,6 @@ void main() {
 		s_floor = fl;
 	}
 	barrier();
-	// Mapped guide (previous luminance per bin, for the gather pass to blend into the new guide).
-	if (lane < 8u) {
-		mapped[probe_index * MAPPED_STRIDE + lane] = vec4(s_own[lane * 4u], s_own[lane * 4u + 1u], s_own[lane * 4u + 2u], s_own[lane * 4u + 3u]);
-	} else if (lane == 8u) {
-		mapped[probe_index * MAPPED_STRIDE + 8u] = vec4(0.0, s_nb[4] != 0u ? 1.0 : 0.0, 0.0, 0.0);
-	}
 
 	if (pr.pos.w < 0.5 || lane >= uint(fr.rays)) {
 		ray_dirs[probe_index * 32u + lane] = vec4(0.0, 0.0, 0.0, -1.0);
@@ -117,22 +120,28 @@ void main() {
 		uint c;
 		if ((lane & 1u) == 1u) {
 			// Guided half: invert the bin CDF with the stratified u.x, then a uniform point in the bin.
-			c = 31u;
-			for (uint k = 0u; k < 32u; k++) {
-				if (u.x * s_valid_sum < s_cdf[k]) {
-					c = k;
-					break;
+			// Binary search of the CDF.
+			uint lo_i = 0u;
+			uint hi_i = GUIDE_BINS - 1u;
+			float target = u.x * s_valid_sum;
+			while (lo_i < hi_i) {
+				uint mid = (lo_i + hi_i) / 2u;
+				if (target < s_cdf[mid]) {
+					hi_i = mid;
+				} else {
+					lo_i = mid + 1u;
 				}
 			}
+			c = lo_i;
 			float lo = c > 0u ? s_cdf[c - 1u] / s_valid_sum : 0.0;
 			float hi = s_cdf[c] / s_valid_sum;
 			float f = clamp((u.x - lo) / max(hi - lo, 1e-8), 0.0, 0.999999);
-			u = vec2((float(c % 4u) + f) / 4.0, (float(c / 4u) + u.y) / 8.0);
+			u = vec2((float(c % GUIDE_RINGS) + f) / float(GUIDE_RINGS), (float(c / GUIDE_RINGS) + u.y) / float(GUIDE_SECTORS));
 		} else {
-			c = min(uint(u.x * 4.0), 3u) + 4u * min(uint(u.y * 8.0), 7u);
+			c = min(uint(u.x * float(GUIDE_RINGS)), GUIDE_RINGS - 1u) + GUIDE_RINGS * min(uint(u.y * float(GUIDE_SECTORS)), GUIDE_SECTORS - 1u);
 		}
 		float q = (s_bin[c] + s_floor) / s_valid_sum;
-		weight = 1.0 / (0.5 + 0.5 * 32.0 * q);
+		weight = 1.0 / (0.5 + 0.5 * float(GUIDE_BINS) * q);
 	}
 	vec3 dw = dir_from_u(u, nw, t, b);
 	ray_dirs[probe_index * 32u + lane] = vec4(transpose(v2w) * dw, weight);

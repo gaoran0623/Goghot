@@ -24,9 +24,9 @@ void main() {
 	vec3 t, b;
 	probe_world_frame(nw, t, b);
 
-	float bin_sum[32];
-	float bin_count[32];
-	for (uint c = 0u; c < 32u; c++) {
+	float bin_sum[GUIDE_BINS];
+	float bin_count[GUIDE_BINS];
+	for (uint c = 0u; c < GUIDE_BINS; c++) {
 		bin_sum[c] = 0.0;
 		bin_count[c] = 0.0;
 	}
@@ -60,24 +60,26 @@ void main() {
 	sh[i * SH_STRIDE + 1u] = sh_g * inv_n;
 	sh[i * SH_STRIDE + 2u] = sh_b * inv_n;
 
-	bool prev_valid = mapped[i * MAPPED_STRIDE + 8u].y > 0.5;
+	bool prev_valid = mapped[i * MAPPED_STRIDE + GUIDE_VEC4].y > 0.5;
 	float total_sum = 0.0;
 	float total_count = 0.0;
-	for (uint c = 0u; c < 32u; c++) {
+	for (uint c = 0u; c < GUIDE_BINS; c++) {
 		total_sum += bin_sum[c];
 		total_count += bin_count[c];
 	}
 	float mean_now = total_count > 0.0 ? total_sum / total_count : 0.0;
-	vec4 out_bins[8];
-	for (uint c = 0u; c < 32u; c++) {
-		float prev = mapped[i * MAPPED_STRIDE + c / 4u][c % 4u];
-		float avg = bin_count[c] > 0.0 ? bin_sum[c] / bin_count[c] : (prev_valid ? prev : mean_now);
-		out_bins[c / 4u][c % 4u] = (prev_valid && bin_count[c] > 0.0) ? mix(prev, avg, 0.25) : avg;
-	}
-	for (uint q = 0u; q < 8u; q++) {
-		guide_cur[i * GUIDE_STRIDE + q] = out_bins[q];
+	for (uint q = 0u; q < GUIDE_VEC4; q++) {
+		vec4 prev4 = mapped[i * MAPPED_STRIDE + q];
+		vec4 out4;
+		for (uint e = 0u; e < 4u; e++) {
+			uint c = q * 4u + e;
+			float prev = prev4[e];
+			float avg = bin_count[c] > 0.0 ? bin_sum[c] / bin_count[c] : (prev_valid ? prev : mean_now);
+			out4[e] = (prev_valid && bin_count[c] > 0.0) ? mix(prev, avg, GUIDE_BLEND) : avg;
+		}
+		guide_cur[i * GUIDE_STRIDE + q] = out4;
 	}
 	vec3 pw = (fr.view_to_world * vec4(pr.pos.xyz, 1.0)).xyz;
-	guide_cur[i * GUIDE_STRIDE + 8u] = vec4(nw, (pr.pos.w > 0.5 && n > 0.0) ? 1.0 : 0.0);
-	guide_cur[i * GUIDE_STRIDE + 9u] = vec4(pw, 0.0);
+	guide_cur[i * GUIDE_STRIDE + GUIDE_VEC4] = vec4(nw, (pr.pos.w > 0.5 && n > 0.0) ? 1.0 : 0.0);
+	guide_cur[i * GUIDE_STRIDE + GUIDE_VEC4 + 1u] = vec4(pw, 0.0);
 }

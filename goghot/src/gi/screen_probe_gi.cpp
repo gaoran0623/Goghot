@@ -87,7 +87,7 @@ struct FrameUBO {
 	float fog_max_frames;
 	float filter_widen_frames;
 	int32_t directional;
-	float pad6;
+	float firefly_ratio;
 	int32_t refl_grid[4];
 	float refl_params[4];
 	float vox_origin[3][4];
@@ -95,8 +95,9 @@ struct FrameUBO {
 	float sky_sh[9][4];
 	int32_t ao_grid[4];
 	float ao_params[4];
+	float filter_params[4];
 };
-static_assert(sizeof(FrameUBO) == 800, "Frame UBO layout");
+static_assert(sizeof(FrameUBO) == 816, "Frame UBO layout");
 
 void store(const Projection &p_m, float *r_out) {
 	for (int c = 0; c < 4; c++) {
@@ -298,9 +299,10 @@ void GoghotScreenProbeGI::_ensure_size(const Vector2i &p_size) {
 	probes = rd->storage_buffer_create(total_probes * 32);
 	rays = rd->storage_buffer_create(total_probes * 32 * 16);
 	ray_dirs = rd->storage_buffer_create(total_probes * 32 * 16);
-	guide[0] = rd->storage_buffer_create(total_probes * 10 * 16); // GUIDE_STRIDE
+	// GUIDE_STRIDE / MAPPED_STRIDE vec4 per probe (gi_common.glsl: GUIDE_BINS / 4 + 2 and + 1).
+	guide[0] = rd->storage_buffer_create(total_probes * 10 * 16);
 	guide[1] = rd->storage_buffer_create(total_probes * 10 * 16);
-	guide_mapped = rd->storage_buffer_create(total_probes * 9 * 16); // MAPPED_STRIDE
+	guide_mapped = rd->storage_buffer_create(total_probes * 9 * 16);
 	radiance = rd->storage_buffer_create(total_probes * 16);
 	filtered = rd->storage_buffer_create(total_probes * 16);
 	sh = rd->storage_buffer_create(total_probes * 3 * 16); // SH_STRIDE
@@ -446,6 +448,8 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	f.guide_enabled = guide_rays ? 1 : 0;
 	f.filter_widen_frames = float(MAX(filter_widen_frames, 0));
 	f.directional = directional_probes ? 1 : 0;
+	f.firefly_ratio = MAX(firefly_ratio, 0.0f);
+	f.filter_params[0] = MAX(firefly_clamp, 0.0f);
 	{
 		std::lock_guard<std::mutex> lock(scene_mutex);
 		if (pending_scene) {
@@ -887,6 +891,8 @@ void GoghotScreenProbeGI::_bind_methods() {
 	GOGHOT_BIND(Variant::BOOL, guide_rays, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::INT, filter_widen_frames, PROPERTY_HINT_RANGE, "0,48,1")
 	GOGHOT_BIND(Variant::BOOL, directional_probes, PROPERTY_HINT_NONE, "")
+	GOGHOT_BIND(Variant::FLOAT, firefly_ratio, PROPERTY_HINT_RANGE, "0,32,0.1")
+	GOGHOT_BIND(Variant::FLOAT, firefly_clamp, PROPERTY_HINT_RANGE, "0,1024,1")
 	GOGHOT_BIND(Variant::FLOAT, short_range_ao, PROPERTY_HINT_RANGE, "0,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, ao_radius, PROPERTY_HINT_RANGE, "0.25,8,0.05")
 	GOGHOT_BIND(Variant::INT, ao_stable_frames, PROPERTY_HINT_RANGE, "1,64,1")

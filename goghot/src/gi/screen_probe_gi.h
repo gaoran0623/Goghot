@@ -71,6 +71,10 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	int filter_widen_frames = 8;
 	// Directional probes: per-probe L1 SH, evaluated with each pixel's normal (gi_common.glsl).
 	bool directional_probes = true;
+	// Probe firefly spreading: radiance above this multiple of the 3x3 median is spread over 7x7 probes (0 = off).
+	float firefly_ratio = 4.0f;
+	// Probe radiance above this multiple of the 3x3 median is dropped (rare slivers of a very bright sky; 0 = off).
+	float firefly_clamp = 32.0f;
 	// Short-range AO (tier A): strength (0 = off), ray length in probe spacings, history frames after which a
 	// texel traces one frame in four, history cap. Off by default: measured 2026-11-22 against Cycles it
 	// darkens contact areas the probes already darken (cornell_box FLIP 0.0547 -> 0.0621, indoor_window
@@ -204,6 +208,8 @@ public:
 	GOGHOT_PROP(bool, guide_rays)
 	GOGHOT_PROP(int, filter_widen_frames)
 	GOGHOT_PROP(bool, directional_probes)
+	GOGHOT_PROP(float, firefly_ratio)
+	GOGHOT_PROP(float, firefly_clamp)
 	GOGHOT_PROP(float, short_range_ao)
 	GOGHOT_PROP(float, ao_radius)
 	GOGHOT_PROP(int, ao_stable_frames)

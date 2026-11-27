@@ -44,7 +44,7 @@ layout(set = 0, binding = 0, std140) uniform Frame {
 	float fog_max_frames;
 	float filter_widen_frames; // probe filter grows to 5x5 where the pixel history is shorter (0 = off)
 	int directional; // directional probes: L1 SH per probe, evaluated per pixel normal in the resolve
-	float pad6;
+	float firefly_ratio; // probe filter: radiance above this x the 3x3 median is spread over 7x7 (0 = off)
 	ivec4 refl_grid; // xy: half resolution size, z: enabled, w: launch index where reflection rays start
 	vec4 refl_params; // x: max traced roughness, y/z: history frames at roughness 0 / max, w: normal power
 	vec4 vox_origin[3]; // tier B clipmap cascades: xyz world min corner, w voxel size
@@ -52,6 +52,7 @@ layout(set = 0, binding = 0, std140) uniform Frame {
 	vec4 sky_sh[9]; // L2 spherical harmonics of the sky radiance (linear, world space), used when sky.w > 0.5
 	ivec4 ao_grid; // short-range AO: xy half resolution size, z enabled (tier A), w launch index where AO rays start
 	vec4 ao_params; // x strength (0 = off), y ray length in probe spacings, z stable frames, w max history frames
+	vec4 filter_params; // x: firefly_clamp (probe radiance above this x the 3x3 median is dropped, 0 = off)
 }
 fr;
 
@@ -127,17 +128,24 @@ float hash_f(uint x) {
 	return float(hash_u(x) >> 8) * (1.0 / 16777216.0);
 }
 
-// Lighting importance sampling (Lumen-style guiding). A probe's hemisphere is split into 32 bins of
-// equal cosine-weighted solid angle: 4 bins in u.x = sin^2(theta) times 8 in phi, around the WORLD
-// normal (so the bins of a surface do not change when the camera turns). Each frame the gather pass
-// stores the mean luminance seen per bin (GUIDE_STRIDE vec4 per probe: 8 x 4 bins, world normal +
-// valid, world position); the next frame's probe at the same surface draws half its rays from that
-// distribution (bright directions such as a sunlit floor seen from a ceiling get more rays), half
-// cosine distributed. The estimator weight of a ray is 1 / (0.5 + 0.5 * 32 * q_bin) (balance
+// Lighting importance sampling (Lumen-style guiding). A probe's hemisphere is split into GUIDE_BINS
+// bins of equal cosine-weighted solid angle: GUIDE_RINGS bins in u.x = sin^2(theta) times
+// GUIDE_SECTORS in phi, around the WORLD normal (so the bins of a surface do not change when the camera
+// turns). Each frame the gather pass stores the mean luminance seen per bin (GUIDE_STRIDE vec4 per
+// probe: the bins, world normal + valid, world position), blended over frames (GUIDE_BLEND); the
+// next frame's probe at the same surface draws half its rays from that distribution (bright
+// directions such as a sunlit floor seen from a ceiling, or a small window, get more rays), half
+// cosine distributed. The estimator weight of a ray is 1 / (0.5 + 0.5 * GUIDE_BINS * q_bin) (balance
 // heuristic of the two halves), so the result stays unbiased and a wrong guide only costs variance.
-const uint GUIDE_BINS = 32u;
-const uint GUIDE_STRIDE = 10u; // vec4s per probe in the guide buffers
-const uint MAPPED_STRIDE = 9u; // vec4s per probe in the mapped guide: 8 x 4 bins + (sum, valid, 0, 0)
+const uint GUIDE_RINGS = 4u;
+const uint GUIDE_SECTORS = 8u;
+const uint GUIDE_BINS = GUIDE_RINGS * GUIDE_SECTORS;
+const uint GUIDE_VEC4 = GUIDE_BINS / 4u;
+const uint GUIDE_STRIDE = GUIDE_VEC4 + 2u; // vec4s per probe in the guide buffers
+const uint MAPPED_STRIDE = GUIDE_VEC4 + 1u; // vec4s per probe in the mapped guide: bins + (0, valid, 0, 0)
+const float GUIDE_BLEND = 0.25; // weight of this frame's bin mean in the guide
+// (64 bins and a 0.1 blend were tried: no measurable gain on the bench or on a cell lit through window
+// slits, at a higher cost)
 
 void probe_world_frame(vec3 nw, out vec3 t, out vec3 b) {
 	t = normalize(abs(nw.y) < 0.99 ? cross(nw, vec3(0, 1, 0)) : cross(nw, vec3(1, 0, 0)));
@@ -156,9 +164,9 @@ uint guide_bin(vec3 d, vec3 nw, vec3 t, vec3 b) {
 	float ux = 1.0 - c * c;
 	float uy = atan(dot(d, b), dot(d, t)) / (2.0 * PI);
 	uy = uy < 0.0 ? uy + 1.0 : uy;
-	uint ix = min(uint(ux * 4.0), 3u);
-	uint iy = min(uint(uy * 8.0), 7u);
-	return ix + 4u * iy;
+	uint ix = min(uint(ux * float(GUIDE_RINGS)), GUIDE_RINGS - 1u);
+	uint iy = min(uint(uy * float(GUIDE_SECTORS)), GUIDE_SECTORS - 1u);
+	return ix + GUIDE_RINGS * iy;
 }
 
 // Directional probes. Besides its irradiance at its own normal (radiance[], unbiased), each probe keeps an
