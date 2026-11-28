@@ -3,9 +3,9 @@
 		"version_major": 4,
 		"version_minor": 8,
 		"version_patch": 0,
-		"version_status": "beta",
+		"version_status": "rc",
 		"version_build": "custom_build",
-		"version_full_name": "Godot Engine v4.8.beta.custom_build",
+		"version_full_name": "Godot Engine v4.8.rc.custom_build",
 		"precision": "single"
 	},
 	"builtin_class_sizes": [
@@ -79764,6 +79764,33 @@
 					}
 				},
 				{
+					"name": "set_extra_callback_types",
+					"is_const": false,
+					"is_vararg": false,
+					"is_static": false,
+					"is_virtual": false,
+					"hash": 1286410249,
+					"arguments": [
+						{
+							"name": "types",
+							"type": "int",
+							"meta": "int32"
+						}
+					]
+				},
+				{
+					"name": "get_extra_callback_types",
+					"is_const": true,
+					"is_vararg": false,
+					"is_static": false,
+					"is_virtual": false,
+					"hash": 3905245786,
+					"return_value": {
+						"type": "int",
+						"meta": "int32"
+					}
+				},
+				{
 					"name": "set_access_resolved_color",
 					"is_const": false,
 					"is_vararg": false,
@@ -79946,6 +79973,12 @@
 					"name": "effect_callback_type",
 					"setter": "set_effect_callback_type",
 					"getter": "get_effect_callback_type"
+				},
+				{
+					"type": "int",
+					"name": "extra_callback_types",
+					"setter": "set_extra_callback_types",
+					"getter": "get_extra_callback_types"
 				},
 				{
 					"type": "bool",
@@ -262551,6 +262584,25 @@
 						{
 							"name": "callback",
 							"type": "Callable"
+						}
+					]
+				},
+				{
+					"name": "compositor_effect_set_extra_callback_types",
+					"is_const": false,
+					"is_vararg": false,
+					"is_static": false,
+					"is_virtual": false,
+					"hash": 3411492887,
+					"arguments": [
+						{
+							"name": "effect",
+							"type": "RID"
+						},
+						{
+							"name": "types",
+							"type": "int",
+							"meta": "uint32"
 						}
 					]
 				},
