@@ -174,6 +174,10 @@ bool GIWorldTracer::init(RenderingDevice *p_rd, const String &, const String &) 
 		Ref<RDTextureView> tv;
 		tv.instantiate();
 		white_texture = rd->texture_create(tf, tv, data);
+		PackedByteArray mode;
+		mode.resize(16);
+		mode.fill(0);
+		launch_mode_buffer = rd->storage_buffer_create(16, mode);
 		Ref<RDSamplerState> ss;
 		ss.instantiate();
 		ss->set_min_filter(RD::SAMPLER_FILTER_LINEAR);
@@ -281,7 +285,7 @@ void GIWorldTracer::free() {
 	_free_geometry();
 	_free_mesh_cache();
 	_free_voxel();
-	for (RID *r : { &tlas, &geo_buffer, &light_buffer, &cache, &cache_resolve_shader, &rt_shader, &shadow_miss_shader, &white_texture, &texture_sampler, &skin_normals_shader }) {
+	for (RID *r : { &tlas, &geo_buffer, &light_buffer, &cache, &cache_resolve_shader, &rt_shader, &shadow_miss_shader, &white_texture, &texture_sampler, &skin_normals_shader, &launch_mode_buffer }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r); // shaders free their pipelines / SBT
 		}
@@ -940,7 +944,7 @@ bool GIWorldTracer::_update_scene(const GISceneSnapshot &p_snap, bool p_deformed
 	return true;
 }
 
-void GIWorldTracer::trace(const RID &p_frame_ubo, const RID &p_probes, const RID &p_rays, const RID &p_counter, const RID &p_fog_rays, const RID &p_refl, const RID &p_ray_dirs, const RID &p_ao_rays, const RID &p_ray_hits, uint32_t p_ray_count) {
+void GIWorldTracer::trace(const RID &p_frame_ubo, const RID &p_probes, const RID &p_rays, const RID &p_counter, const RID &p_fog_rays, const RID &p_refl, const RID &p_ray_dirs, const RID &p_ao_rays, const RID &p_ray_hits, const RID &p_vis_rays, uint32_t p_ray_count, uint32_t p_mode) {
 	TypedArray<RDUniform> us;
 	us.push_back(uni(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p_frame_ubo));
 	us.push_back(uni(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 1, tlas));
@@ -969,6 +973,13 @@ void GIWorldTracer::trace(const RID &p_frame_ubo, const RID &p_probes, const RID
 	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, p_ray_dirs));
 	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, p_ao_rays));
 	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, p_ray_hits));
+	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_vis_rays));
+	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, launch_mode_buffer));
+	PackedByteArray mode;
+	mode.resize(16);
+	mode.fill(0);
+	mode.encode_u32(0, p_mode); // raygen: 0 main launch, 1 ReSTIR spatial visibility rays
+	rd->buffer_update(launch_mode_buffer, 0, 16, mode);
 	RID uset = UniformSetCacheRD::get_cache(rt_shader, 0, us);
 	const int64_t list = rd->raytracing_list_begin();
 	rd->raytracing_list_bind_raytracing_pipeline(list, rt_pipeline);

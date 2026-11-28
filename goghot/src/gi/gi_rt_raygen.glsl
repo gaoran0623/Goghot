@@ -171,8 +171,23 @@ void ao_ray(uint i) {
 	ao_rays[i].d.w = trace_shadow(r.o.xyz, r.d.xyz, r.o.w);
 }
 
+// ReSTIR spatial reuse: is the neighbour's sample visible from this probe? (shadow casters, like the
+// direct light visibility)
+void vis_ray(uint i) {
+	VisRay v = vis_rays[i];
+	if (v.o.w < 0.0) {
+		return;
+	}
+	float len = v.o.w == 0.0 ? 1e5 : v.o.w;
+	vis_rays[i].d.w = trace_shadow(v.o.xyz, v.d.xyz, len) > 0.5 ? 1.0 : 0.0;
+}
+
 void main() {
 	uint ray_index = gl_LaunchIDEXT.x;
+	if (launch_mode.x == 1u) {
+		vis_ray(ray_index);
+		return;
+	}
 	if (fr.ao_grid.z != 0 && ray_index >= uint(fr.ao_grid.w)) {
 		ao_ray(ray_index - uint(fr.ao_grid.w));
 		return;

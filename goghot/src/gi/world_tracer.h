@@ -56,7 +56,7 @@ public:
 	uint32_t light_count() const { return lights_used; }
 
 	// Traces rays[] entries with w == 0 (see gi_rt_raygen.glsl). p_ray_count = probes * 32.
-	void trace(const godot::RID &p_frame_ubo, const godot::RID &p_probes, const godot::RID &p_rays, const godot::RID &p_counter, const godot::RID &p_fog_rays, const godot::RID &p_refl, const godot::RID &p_ray_dirs, const godot::RID &p_ao_rays, const godot::RID &p_ray_hits, uint32_t p_ray_count);
+	void trace(const godot::RID &p_frame_ubo, const godot::RID &p_probes, const godot::RID &p_rays, const godot::RID &p_counter, const godot::RID &p_fog_rays, const godot::RID &p_refl, const godot::RID &p_ray_dirs, const godot::RID &p_ao_rays, const godot::RID &p_ray_hits, const godot::RID &p_vis_rays, uint32_t p_ray_count, uint32_t p_mode = 0);
 	void resolve_cache(const godot::RID &p_frame_ubo);
 	// Tier B. voxel_setup() fills the clipmap placement (camera-centered, voxel snapped) for the UBO;
 	// voxel_update() voxelizes + injects light (needs the UBO), voxel_trace() resolves the rays.
@@ -97,6 +97,7 @@ private:
 	godot::RID position_storage; // packed float3, bindable as storage (voxelization)
 	static constexpr uint32_t MAX_TEXTURES = 128;
 	godot::RID white_texture, texture_sampler;
+	godot::RID launch_mode_buffer; // uvec4: raygen launch mode (gi_rt_common.glsl)
 	godot::TypedArray<godot::RID> texture_table;
 	struct MeshGPU {
 		godot::RID blas;

@@ -43,6 +43,10 @@ layout(set = 0, binding = 14) uniform sampler texture_sampler;
 layout(set = 0, binding = 15, std430) restrict readonly buffer RayDirs { vec4 ray_dirs[]; }; // gi_ray_sample.glsl
 layout(set = 0, binding = 16, std430) restrict buffer AORays { AORay ao_rays[]; }; // gi_ao_prep.glsl
 layout(set = 0, binding = 17, std430) restrict writeonly buffer RayHits { vec4 ray_hits[]; }; // ReSTIR hit records
+layout(set = 0, binding = 18, std430) restrict buffer VisRays { VisRay vis_rays[]; }; // ReSTIR spatial visibility
+// Launch mode (x: 0 main launch, 1 ReSTIR spatial visibility rays), set before each launch. Not a push
+// constant: every shader of the pipeline (the shadow miss is a separate one) must share its layout.
+layout(set = 0, binding = 19, std430) restrict readonly buffer LaunchMode { uvec4 launch_mode; };
 
 // Texture coordinate and albedo texture lookup at a hit (closest and any hit).
 vec2 hit_uv(Geo g, uint prim, vec2 bary) {
