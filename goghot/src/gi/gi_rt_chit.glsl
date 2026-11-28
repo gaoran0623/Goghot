@@ -26,4 +26,5 @@ void main() {
 		hit.emission = g.emission_multiply != 0u ? g.emission.rgb * et : g.emission.rgb + et * g.emission_energy;
 	}
 	hit.backface = back ? 1.0 : 0.0;
+	hit.two_sided = g.albedo.w;
 }

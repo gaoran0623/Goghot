@@ -67,5 +67,5 @@ struct HitPayload {
 	vec3 albedo;
 	float backface;
 	vec3 emission;
-	float pad;
+	float two_sided; // 1: double sided material (foliage cards): light through it (gi_rt_raygen.glsl)
 };

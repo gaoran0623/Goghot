@@ -101,8 +101,22 @@ vec3 direct_light(vec3 p, vec3 n) {
 
 bool trace_hit(vec3 o, vec3 d) {
 	hit.t = -1.0;
+	hit.two_sided = 0.0;
 	traceRayEXT(tlas, gl_RayFlagsNoneEXT, 0xFF, 0, 1, 0, o, 0.0, d, 1e5, 0); // opacity comes from instance flags
 	return hit.t >= 0.0;
+}
+
+// Thin double sided surfaces (leaves, grass cards, curtains) let part of the light that reaches their
+// back side through: a backlit canopy glows instead of staying black on its shaded side (Lumen's two
+// sided foliage). Fraction of the back side's direct light transmitted (diffusely, tinted by albedo).
+const float TWO_SIDED_TRANSMISSION = 0.4;
+
+vec3 surface_direct(vec3 p, vec3 n, float two_sided) {
+	vec3 d = direct_light(p, n);
+	if (two_sided > 0.5) {
+		d += TWO_SIDED_TRANSMISSION * direct_light(p, -n);
+	}
+	return d;
 }
 
 vec3 cosine_dir(vec3 n, vec2 u) {
@@ -126,9 +140,10 @@ vec3 shade_simple(vec3 origin, vec3 dir) {
 	vec3 nrm = hit.normal;
 	vec3 albedo = hit.albedo;
 	vec3 emission = hit.emission;
+	float two_sided = hit.two_sided;
 	vec4 c;
 	vec3 ind = cache_lookup(p, nrm, c) ? c.rgb : vec3(0.0);
-	return emission + albedo * (direct_light(p, nrm) + ind);
+	return emission + albedo * (surface_direct(p, nrm, two_sided) + ind);
 }
 
 // Fog GI volume ray: uniform sphere direction from a jittered point in the voxel. Hits are shaded
@@ -227,7 +242,7 @@ void main() {
 			hit1 = vec4(n, 0.0);
 			vec3 albedo = hit.albedo;
 			vec3 emission = hit.emission;
-			vec3 direct = direct_light(p, n);
+			vec3 direct = surface_direct(p, n, hit.two_sided);
 
 			// Indirect at p: one cosine bounce ray. Its hit radiance is computed with fresh direct light
 			// (shadow rays) plus the cached indirect there, so light changes show up in the first two
@@ -244,9 +259,10 @@ void main() {
 					vec3 n2 = hit.normal;
 					vec3 a2 = hit.albedo;
 					vec3 e2 = hit.emission;
+					float ts2 = hit.two_sided;
 					vec4 c2;
 					vec3 ind2 = cache_lookup(p2, n2, c2) ? c2.rgb : vec3(0.0);
-					incoming = e2 + a2 * (direct_light(p2, n2) + ind2);
+					incoming = e2 + a2 * (surface_direct(p2, n2, ts2) + ind2);
 				}
 			}
 			// Cache stores incident indirect radiance (cosine-weighted mean = indirect irradiance / PI).
