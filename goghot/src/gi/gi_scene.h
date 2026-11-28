@@ -54,6 +54,7 @@ struct GIMaterial {
 	bool emission_multiply = false;
 	float emission_energy = 1.0f;
 	godot::Color emission_texture_average = godot::Color(1, 1, 1); // linear (voxel tier)
+	bool capture = false; // ShaderMaterial without readable albedo uniforms: albedo from a render of it (material capture)
 };
 
 struct GIInstance {
@@ -127,6 +128,26 @@ protected:
 	// Per update: materials by RID (each distinct material is evaluated once per frame).
 	std::unordered_map<uint64_t, GIMaterial> frame_materials;
 	const GIMaterial &_material_cached(const godot::Ref<godot::Material> &p_mat);
+	// Material capture: a ShaderMaterial whose albedo the tracer cannot read (no albedo / texture_albedo
+	// uniforms: procedural colour, texture mixes, ...) is rendered once, unlit (Godot's unshaded debug
+	// draw runs the material's own shader), on a mesh that uses it; the average colour of the covered
+	// pixels becomes its GI albedo. A few small RenderingServer viewports, a few frames each; when a batch
+	// is done every node is re-read once so the new albedo reaches the tracer.
+	struct CaptureJob {
+		uint64_t mat_id = 0;
+		godot::Ref<godot::Material> mat;
+		godot::Ref<godot::Mesh> mesh;
+		godot::RID vp, cam, inst;
+		uint32_t wait = 0;
+	};
+	std::unordered_map<uint64_t, godot::Color> captured; // material RID id -> linear average albedo
+	std::unordered_set<uint64_t> capture_pending;
+	std::vector<CaptureJob> capture_queue, capture_active;
+	godot::RID capture_scenario, capture_env;
+	bool capture_invalidate = false;
+	void _capture_request(const godot::Ref<godot::Material> &p_mat, const godot::Ref<godot::Mesh> &p_mesh);
+	void _capture_step();
+	void _capture_free();
 	std::shared_ptr<const std::vector<GIMaterial>> _materials_of(const godot::Ref<godot::Mesh> &p_mesh, const GIMeshCPU &p_cpu,
 			const godot::Ref<godot::Material> &p_override, const godot::GeometryInstance3D *p_geo);
 	// World tracer culling of small, distant instances (their GI contribution is negligible; on screen

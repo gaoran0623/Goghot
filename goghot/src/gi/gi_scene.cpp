@@ -23,6 +23,7 @@
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/directional_light3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/geometry_instance3d.hpp>
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
@@ -158,6 +159,9 @@ GoghotGIScene::TextureStats GoghotGIScene::_texture_stats(const Ref<Texture2D> &
 	return st;
 }
 
+// Ray opacity of ShaderMaterials that read the screen texture (see _material_of).
+static constexpr float SCREEN_TEXTURE_OPACITY = 0.2f;
+
 GIMaterial GoghotGIScene::_material_of(const Ref<Material> &p_mat) {
 	GIMaterial out;
 	out.albedo = Color(0.5f, 0.5f, 0.5f);
@@ -223,6 +227,14 @@ GIMaterial GoghotGIScene::_material_of(const Ref<Material> &p_mat) {
 			out.albedo = Color(a.r, a.g, a.b);
 		}
 		Ref<Texture2D> tex = param("texture_albedo");
+		if (av.get_type() != Variant::COLOR && tex.is_null()) {
+			// Nothing readable: the albedo comes from a render of the material (material capture).
+			out.capture = true;
+			auto cit = captured.find(p_mat->get_rid().get_id());
+			if (cit != captured.end()) {
+				out.albedo = cit->second;
+			}
+		}
 		if (tex.is_valid()) {
 			out.albedo_texture = tex->get_rid();
 			const TextureStats st = _texture_stats(tex);
@@ -238,6 +250,12 @@ GIMaterial GoghotGIScene::_material_of(const Ref<Material> &p_mat) {
 		out.double_sided = code.contains("cull_disabled");
 		if (out.alpha_scissor < 0.0f) {
 			out.coverage = 1.0f;
+		}
+		// A shader that draws what is behind it (screen texture: water, refractive glass) is see-through
+		// whatever its ALPHA: most rays pass (stochastically, like alpha blended materials), so the bed of
+		// a stream or a room behind glass keeps its light.
+		if (code.contains("hint_screen_texture")) {
+			out.opacity = MIN(out.opacity, SCREEN_TEXTURE_OPACITY);
 		}
 	}
 	return out;
@@ -263,6 +281,9 @@ std::shared_ptr<const std::vector<GIMaterial>> GoghotGIScene::_materials_of(cons
 			m = mi ? mi->get_active_material(surf.source_surface) : p_mesh->surface_get_material(surf.source_surface);
 		}
 		v->push_back(_material_cached(m));
+		if (v->back().capture && m.is_valid() && !captured.count(m->get_rid().get_id())) {
+			_capture_request(m, p_mesh);
+		}
 	}
 	// Intern by content: an unchanged material set keeps the same shared vector across refreshes, so the
 	// world tracer's instance structure signature (which uses the pointer) stays stable.
@@ -448,6 +469,7 @@ void GoghotGIScene::_notification(int p_what) {
 		relevant_nodes.clear();
 		relevant_set.clear();
 		node_records.clear();
+		_capture_free();
 	}
 }
 
@@ -804,6 +826,7 @@ void GoghotGIScene::update_now() {
 	new_meshes = 0;
 	culled = 0;
 	update_frame++;
+	_capture_step();
 	frame_materials.clear();
 	cull_valid = false;
 	if (Viewport *vp = get_viewport()) {
@@ -1019,6 +1042,13 @@ Dictionary GoghotGIScene::get_collect_stats() const {
 	d["fast_reads"] = int64_t(fast_reads);
 	d["feed_active"] = feed_active;
 	d["feed_records"] = int64_t(feed_records);
+	// Material capture: material RID id -> captured linear albedo
+	Dictionary cap;
+	for (const auto &kv : captured) {
+		cap[int64_t(kv.first)] = kv.second;
+	}
+	d["captured"] = cap;
+	d["capture_pending"] = int64_t(capture_pending.size());
 	return d;
 }
 
@@ -1051,6 +1081,120 @@ void GoghotGIScene::set_gi(const Ref<GoghotScreenProbeGI> &p_gi) {
 
 Ref<GoghotScreenProbeGI> GoghotGIScene::get_gi() const {
 	return gi;
+}
+
+void GoghotGIScene::_capture_request(const Ref<Material> &p_mat, const Ref<Mesh> &p_mesh) {
+	const uint64_t id = p_mat->get_rid().get_id();
+	if (p_mesh.is_null() || capture_pending.count(id)) {
+		return;
+	}
+	capture_pending.insert(id);
+	CaptureJob j;
+	j.mat_id = id;
+	j.mat = p_mat;
+	j.mesh = p_mesh;
+	capture_queue.push_back(j);
+}
+
+void GoghotGIScene::_capture_step() {
+	RenderingServer *rs = RenderingServer::get_singleton();
+	for (size_t i = 0; i < capture_active.size();) {
+		CaptureJob &j = capture_active[i];
+		if (++j.wait < 3) { // rendered on the next frame draw; read after it
+			i++;
+			continue;
+		}
+		Color avg(0.5f, 0.5f, 0.5f);
+		Ref<Image> img = rs->texture_2d_get(rs->viewport_get_texture(j.vp));
+		if (img.is_valid() && !img->is_empty()) {
+			if (img->is_compressed()) {
+				img->decompress();
+			}
+			img->convert(Image::FORMAT_RGBA8);
+			const PackedByteArray d = img->get_data();
+			double r = 0, g = 0, b = 0;
+			int64_t n = 0;
+			for (int64_t k = 0; k + 3 < d.size(); k += 4) {
+				if (d[k + 3] < 128) {
+					continue; // background / cut out
+				}
+				const Color l = Color(d[k] / 255.0f, d[k + 1] / 255.0f, d[k + 2] / 255.0f).srgb_to_linear();
+				r += l.r;
+				g += l.g;
+				b += l.b;
+				n++;
+			}
+			if (n > 0) {
+				avg = Color(float(r / n), float(g / n), float(b / n));
+			}
+		}
+		captured[j.mat_id] = avg;
+		capture_pending.erase(j.mat_id);
+		rs->free_rid(j.inst);
+		rs->free_rid(j.vp);
+		rs->free_rid(j.cam);
+		capture_active.erase(capture_active.begin() + i);
+		capture_invalidate = true;
+	}
+	while (capture_active.size() < 4 && !capture_queue.empty()) {
+		CaptureJob j = capture_queue.back();
+		capture_queue.pop_back();
+		if (!capture_scenario.is_valid()) {
+			capture_scenario = rs->scenario_create();
+			capture_env = rs->environment_create();
+			rs->environment_set_background(capture_env, RenderingServer::ENV_BG_CLEAR_COLOR);
+			rs->environment_set_tonemap(capture_env, RenderingServer::ENV_TONE_MAPPER_LINEAR, 1.0f, 1.0f);
+			rs->scenario_set_environment(capture_scenario, capture_env);
+		}
+		const AABB a = j.mesh->get_aabb();
+		const float size = MAX(a.get_longest_axis_size(), 0.01f) * 1.2f;
+		const Vector3 c = a.get_center();
+		// One view from above at an angle: sees tops (grass, ground cover) and sides.
+		const Vector3 dir = Vector3(0.5f, 0.75f, 0.45f).normalized();
+		j.vp = rs->viewport_create();
+		rs->viewport_set_size(j.vp, 64, 64);
+		rs->viewport_set_transparent_background(j.vp, true);
+		rs->viewport_set_debug_draw(j.vp, RenderingServer::VIEWPORT_DEBUG_DRAW_UNSHADED);
+		rs->viewport_set_scenario(j.vp, capture_scenario);
+		j.cam = rs->camera_create();
+		rs->camera_set_orthogonal(j.cam, size, 0.01f, size * 4.0f);
+		rs->camera_set_transform(j.cam, Transform3D(Basis(), c + dir * size * 2.0f).looking_at(c, Vector3(0, 1, 0)));
+		rs->viewport_attach_camera(j.vp, j.cam);
+		j.inst = rs->instance_create2(j.mesh->get_rid(), capture_scenario);
+		rs->instance_geometry_set_material_override(j.inst, j.mat->get_rid());
+		rs->instance_geometry_set_cast_shadows_setting(j.inst, RenderingServer::SHADOW_CASTING_SETTING_OFF);
+		rs->viewport_set_active(j.vp, true);
+		rs->viewport_set_update_mode(j.vp, RenderingServer::VIEWPORT_UPDATE_ONCE);
+		capture_active.push_back(j);
+	}
+	if (capture_invalidate && capture_active.empty() && capture_queue.empty()) {
+		// Re-read every node once: their material sets now carry the captured albedos.
+		capture_invalidate = false;
+		for (auto &kv : node_records) {
+			kv.second.valid = false;
+		}
+		for (auto &kv : node_out) {
+			kv.second.valid = false;
+		}
+	}
+}
+
+void GoghotGIScene::_capture_free() {
+	RenderingServer *rs = RenderingServer::get_singleton();
+	for (CaptureJob &j : capture_active) {
+		rs->free_rid(j.inst);
+		rs->free_rid(j.vp);
+		rs->free_rid(j.cam);
+	}
+	capture_active.clear();
+	capture_queue.clear();
+	capture_pending.clear();
+	if (capture_scenario.is_valid()) {
+		rs->free_rid(capture_scenario);
+		rs->free_rid(capture_env);
+		capture_scenario = RID();
+		capture_env = RID();
+	}
 }
 
 void GoghotGIScene::_bind_methods() {
