@@ -50,6 +50,7 @@
   - A：硬件光追（Vulkan，BLAS/TLAS，any-hit 支持 alpha 植被，蒙皮用 compute 预蒙皮）
   - B：无 RT 显卡时用体素/HDDA 追踪（参考 HDDAGI, godotengine/godot#119869）
   - C：低端回退 SSIL + SSAO + 稀疏探针
+- 探针级 ReSTIR（可选，A 档，默认关）：每个屏幕探针存 reservoir，时间/空间重用找到过的亮光路（小窗、缝隙、小发光体）；设计见 `goghot/docs/restir_gi_design.md`，分步实施、逐步验收（2026-11-28 用户同意，先做步骤 0–1）
 - 世界空间辐射缓存：空间哈希缓存（SHaRC 思路），camera-centered clipmap；负责多次反弹、屏幕外自发光、远距离降噪；半透明与体积雾直接采样它
 - 命中材质：自动从材质贴图生成低分辨率 albedo/emissive 表，按实例索引
 - 反射：粗糙复用探针；光滑 SSR → 追踪回退
