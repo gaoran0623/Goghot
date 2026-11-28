@@ -11,7 +11,7 @@ struct Geo {
 	uint texture; // albedo texture slot, 0xFFFFFFFF = none
 	uint alpha_scissor; // float bits, < 0 = opaque
 	vec4 albedo; // rgb linear albedo (times the texture), w: 1 = double sided
-	vec4 emission; // linear radiance
+	vec4 emission; // linear radiance; w: 2 = front faces only (back faces never hit, any hit)
 	uint emission_texture; // texture slot, 0xFFFFFFFF = none
 	uint emission_multiply; // 1: emission * texture, 0: emission + texture * energy
 	float emission_energy;

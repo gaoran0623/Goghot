@@ -1,5 +1,6 @@
 #pragma once
 
+#include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/node.hpp>
 #include <godot_cpp/classes/geometry_instance3d.hpp>
 #include <godot_cpp/classes/mesh.hpp>
@@ -54,6 +55,7 @@ struct GIMaterial {
 	bool emission_multiply = false;
 	float emission_energy = 1.0f;
 	godot::Color emission_texture_average = godot::Color(1, 1, 1); // linear (voxel tier)
+	bool front_only = false; // rays pass through its back faces (terrain: a probe just under the GI mesh still sees out)
 	bool capture = false; // ShaderMaterial without readable albedo uniforms: albedo from a render of it (material capture)
 };
 
@@ -145,6 +147,17 @@ protected:
 	std::vector<CaptureJob> capture_queue, capture_active;
 	godot::RID capture_scenario, capture_env;
 	bool capture_invalidate = false;
+	// Terrain3D nodes: one GI mesh + baked colour texture per region (gi_scene.cpp, _collect_terrain).
+	struct TerrainTile {
+		std::shared_ptr<const GIMeshCPU> mesh;
+		std::shared_ptr<const std::vector<GIMaterial>> materials;
+		godot::AABB aabb;
+		godot::Ref<godot::ImageTexture> texture;
+	};
+	std::unordered_map<uint64_t, std::vector<TerrainTile>> terrain_tiles; // Terrain3D node id
+	std::unordered_map<int, godot::Color> terrain_tex_colors; // ground texture id -> linear average albedo
+	godot::Color _terrain_texture_color(godot::Object *p_assets, int p_id);
+	void _collect_terrain(godot::Node *p_node, GISceneSnapshot &r_snap, std::unordered_map<uint64_t, uint32_t> &r_mesh_index);
 	void _capture_request(const godot::Ref<godot::Material> &p_mat, const godot::Ref<godot::Mesh> &p_mesh);
 	void _capture_step();
 	void _capture_free();

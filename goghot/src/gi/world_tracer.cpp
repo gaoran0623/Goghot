@@ -866,12 +866,12 @@ bool GIWorldTracer::_update_scene(const GISceneSnapshot &p_snap, bool p_deformed
 			};
 			const uint32_t ti = slot_of(mat.albedo_texture);
 			const uint32_t ei = slot_of(mat.emission_texture);
-			alpha_tested = alpha_tested || (mat.alpha_scissor >= 0.0f && ti != 0xFFFFFFFFu) || mat.opacity < 1.0f;
+			alpha_tested = alpha_tested || (mat.alpha_scissor >= 0.0f && ti != 0xFFFFFFFFu) || mat.opacity < 1.0f || mat.front_only;
 			float scissor = ti != 0xFFFFFFFFu ? mat.alpha_scissor : -1.0f;
 			uint32_t scissor_bits;
 			memcpy(&scissor_bits, &scissor, 4);
 			rows.push_back({ index_bases[gi.mesh] + m.surfaces[s].index_base, vertex_base + m.surfaces[s].vertex_base, ti, scissor_bits,
-					{ mat.albedo.r, mat.albedo.g, mat.albedo.b, mat.double_sided ? 1.0f : 0.0f }, { mat.emission.r, mat.emission.g, mat.emission.b, 1.0f },
+					{ mat.albedo.r, mat.albedo.g, mat.albedo.b, mat.double_sided ? 1.0f : 0.0f }, { mat.emission.r, mat.emission.g, mat.emission.b, mat.front_only ? 2.0f : 1.0f },
 					ei, mat.emission_multiply ? 1u : 0u, mat.emission_energy, mat.opacity });
 			if (!rt && !gi.culled) {
 				VoxDraw vd;

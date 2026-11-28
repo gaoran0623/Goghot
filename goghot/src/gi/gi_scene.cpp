@@ -420,7 +420,8 @@ void GoghotGIScene::_collect(Node *p_node, GISceneSnapshot &r_snap, std::unorder
 }
 
 bool GoghotGIScene::_is_relevant(Node *p_node) {
-	return Object::cast_to<GeometryInstance3D>(p_node) != nullptr || Object::cast_to<GridMap>(p_node) != nullptr || Object::cast_to<Light3D>(p_node) != nullptr;
+	return Object::cast_to<GeometryInstance3D>(p_node) != nullptr || Object::cast_to<GridMap>(p_node) != nullptr || Object::cast_to<Light3D>(p_node) != nullptr ||
+			p_node->is_class("Terrain3D");
 }
 
 bool GoghotGIScene::_refresh_due(uint64_t p_id) const {
@@ -470,6 +471,7 @@ void GoghotGIScene::_notification(int p_what) {
 		relevant_set.clear();
 		node_records.clear();
 		_capture_free();
+		terrain_tiles.clear();
 	}
 }
 
@@ -679,6 +681,8 @@ bool GoghotGIScene::_collect_node(Node *p_node, GISceneSnapshot &r_snap, std::un
 				_add_instance(r_snap, r_mesh_index, arr[i + 1], base * Transform3D(arr[i]), Ref<Material>(), instance_key(gm, uint64_t(i / 2)));
 			}
 		}
+	} else if (p_node->is_class("Terrain3D")) {
+		_collect_terrain(p_node, r_snap, r_mesh_index);
 	} else if (DirectionalLight3D *dl = Object::cast_to<DirectionalLight3D>(p_node)) {
 		if (dl->is_visible_in_tree()) {
 			GILight l;
@@ -1081,6 +1085,186 @@ void GoghotGIScene::set_gi(const Ref<GoghotScreenProbeGI> &p_gi) {
 
 Ref<GoghotScreenProbeGI> GoghotGIScene::get_gi() const {
 	return gi;
+}
+
+// Terrain3D (addons/terrain_3d): a plain Node3D that draws its clipmap through the RenderingServer, so
+// the generic collection never sees it. Its height data is turned into one GI mesh per region (every
+// TERRAIN_STEP vertex spacings) with a small baked colour texture (the ground textures' average colours
+// blended like the terrain shader blends them, times the colour map). Built once per terrain node
+// (edits made while running are not picked up until the node re-enters the tree).
+static constexpr int TERRAIN_STEP = 1;
+
+Color GoghotGIScene::_terrain_texture_color(Object *p_assets, int p_id) {
+	auto it = terrain_tex_colors.find(p_id);
+	if (it != terrain_tex_colors.end()) {
+		return it->second;
+	}
+	Color c(0.5f, 0.5f, 0.5f);
+	Object *ta = p_assets ? Object::cast_to<Object>(p_assets->call("get_texture_asset", p_id)) : nullptr;
+	if (ta != nullptr) {
+		Color tint = Color(ta->get("albedo_color")).srgb_to_linear();
+		Color avg(1, 1, 1);
+		Ref<Texture2D> tex = ta->get("albedo_texture");
+		if (tex.is_valid()) {
+			Ref<Image> img = tex->get_image();
+			if (img.is_valid() && !img->is_empty()) {
+				img = img->duplicate();
+				if (img->is_compressed()) {
+					img->decompress();
+				}
+				img->convert(Image::FORMAT_RGBA8);
+				img->resize(16, 16, Image::INTERPOLATE_BILINEAR);
+				double r = 0, g = 0, b = 0;
+				for (int y = 0; y < 16; y++) {
+					for (int x = 0; x < 16; x++) {
+						// alpha of a Terrain3D albedo texture is height, not coverage
+						const Color px = img->get_pixel(x, y);
+						const Color l = Color(px.r, px.g, px.b).srgb_to_linear();
+						r += l.r;
+						g += l.g;
+						b += l.b;
+					}
+				}
+				avg = Color(float(r / 256.0), float(g / 256.0), float(b / 256.0));
+			}
+		}
+		c = Color(avg.r * tint.r, avg.g * tint.g, avg.b * tint.b);
+	}
+	terrain_tex_colors[p_id] = c;
+	return c;
+}
+
+void GoghotGIScene::_collect_terrain(Node *p_node, GISceneSnapshot &r_snap, std::unordered_map<uint64_t, uint32_t> &r_mesh_index) {
+	const uint64_t nid = p_node->get_instance_id();
+	Node3D *n3 = Object::cast_to<Node3D>(p_node);
+	if (n3 == nullptr || !n3->is_visible_in_tree()) {
+		return;
+	}
+	auto it = terrain_tiles.find(nid);
+	if (it == terrain_tiles.end()) {
+		Object *data = Object::cast_to<Object>(p_node->get("data"));
+		Object *assets = Object::cast_to<Object>(p_node->get("assets"));
+		if (data == nullptr) {
+			return;
+		}
+		const Array locs = data->call("get_region_locations");
+		if (locs.is_empty()) {
+			return; // not loaded yet: try again next read
+		}
+		const int region_size = int(p_node->get("region_size"));
+		const float spacing = float(p_node->get("vertex_spacing"));
+		const int n = region_size / TERRAIN_STEP + 1; // samples per side
+		const float step = spacing * TERRAIN_STEP;
+		std::vector<TerrainTile> tiles;
+		for (int ri = 0; ri < locs.size(); ri++) {
+			const Vector2i loc = locs[ri];
+			const Vector3 origin(loc.x * region_size * spacing, 0.0f, loc.y * region_size * spacing);
+			auto mesh = std::make_shared<GIMeshCPU>();
+			mesh->id = 0x4000000000000000ull | ((nid * 1315423911ull + uint64_t(ri)) & 0x3FFFFFFFFFFFFFFFull);
+			std::vector<uint8_t> valid(size_t(n) * n, 0);
+			PackedByteArray texels;
+			texels.resize(int64_t(n) * n * 3);
+			AABB box;
+			bool first = true;
+			double ar = 0, ag = 0, ab = 0;
+			int64_t an = 0;
+			for (int z = 0; z < n; z++) {
+				for (int x = 0; x < n; x++) {
+					const Vector3 p = origin + Vector3(x * step, 0.0f, z * step);
+					const float h = float(data->call("get_height", p));
+					const bool ok = !Math::is_nan(h) && !bool(data->call("get_control_hole", p));
+					valid[size_t(z) * n + x] = ok ? 1 : 0;
+					const Vector3 v(p.x, ok ? h : 0.0f, p.z);
+					Vector3 nrm = data->call("get_normal", p);
+					if (Math::is_nan(nrm.x) || nrm.length_squared() < 0.5f) {
+						nrm = Vector3(0, 1, 0);
+					}
+					mesh->positions.insert(mesh->positions.end(), { v.x, v.y, v.z });
+					mesh->normals.insert(mesh->normals.end(), { nrm.x, nrm.y, nrm.z, 0.0f });
+					mesh->uvs.insert(mesh->uvs.end(), { (x + 0.5f) / n, (z + 0.5f) / n });
+					// Ground colour: base / overlay texture blend (Vector3(base id, overlay id, blend)) times the colour map.
+					const Vector3 tid = data->call("get_texture_id", p);
+					Color c = _terrain_texture_color(assets, int(tid.x));
+					if (tid.z > 0.0f) {
+						c = c.lerp(_terrain_texture_color(assets, int(tid.y)), CLAMP(tid.z, 0.0f, 1.0f));
+					}
+					const Color cm = Color(data->call("get_color", p)).srgb_to_linear();
+					c = Color(c.r * cm.r, c.g * cm.g, c.b * cm.b);
+					const Color s = c.linear_to_srgb();
+					const int64_t o = (int64_t(z) * n + x) * 3;
+					texels.set(o, uint8_t(CLAMP(s.r, 0.0f, 1.0f) * 255.0f + 0.5f));
+					texels.set(o + 1, uint8_t(CLAMP(s.g, 0.0f, 1.0f) * 255.0f + 0.5f));
+					texels.set(o + 2, uint8_t(CLAMP(s.b, 0.0f, 1.0f) * 255.0f + 0.5f));
+					if (ok) {
+						ar += c.r;
+						ag += c.g;
+						ab += c.b;
+						an++;
+						if (first) {
+							box = AABB(v, Vector3());
+							first = false;
+						} else {
+							box.expand_to(v);
+						}
+					}
+				}
+			}
+			for (int z = 0; z + 1 < n; z++) {
+				for (int x = 0; x + 1 < n; x++) {
+					const uint32_t i00 = uint32_t(z * n + x), i10 = i00 + 1, i01 = i00 + uint32_t(n), i11 = i01 + 1;
+					if (!valid[i00] || !valid[i10] || !valid[i01] || !valid[i11]) {
+						continue;
+					}
+					mesh->indices.insert(mesh->indices.end(), { i00, i10, i11, i00, i11, i01 });
+				}
+			}
+			if (mesh->indices.empty()) {
+				continue;
+			}
+			GIMeshCPU::Surface surf;
+			surf.vertex_base = 0;
+			surf.vertex_count = uint32_t(n) * n;
+			surf.index_base = 0;
+			surf.index_count = uint32_t(mesh->indices.size());
+			surf.source_surface = 0;
+			surf.has_normal = true;
+			surf.has_tangent = false;
+			mesh->surfaces.push_back(surf);
+			TerrainTile tile;
+			tile.mesh = mesh;
+			tile.aabb = box.grow(0.1f);
+			tile.texture = ImageTexture::create_from_image(Image::create_from_data(n, n, false, Image::FORMAT_RGB8, texels));
+			GIMaterial mat;
+			mat.albedo = Color(1, 1, 1);
+			mat.emission = Color(0, 0, 0);
+			mat.albedo_texture = tile.texture->get_rid();
+			// Terrain3D draws distant ground with coarser LOD triangles, up to tens of cm below the height
+			// data: probes on the drawn ground can sit under this mesh. Its back faces are not hit.
+			mat.front_only = true;
+			mat.texture_average = an > 0 ? Color(float(ar / an), float(ag / an), float(ab / an)) : Color(0.5f, 0.5f, 0.5f);
+			tile.materials = std::make_shared<std::vector<GIMaterial>>(std::vector<GIMaterial>{ mat });
+			tiles.push_back(tile);
+		}
+		it = terrain_tiles.emplace(nid, std::move(tiles)).first;
+	}
+	for (size_t t = 0; t < it->second.size(); t++) {
+		const TerrainTile &tile = it->second[t];
+		auto mi = r_mesh_index.find(tile.mesh->id);
+		GIInstance inst;
+		if (mi == r_mesh_index.end()) {
+			inst.mesh = uint32_t(r_snap.meshes.size());
+			r_mesh_index[tile.mesh->id] = inst.mesh;
+			r_snap.meshes.push_back(tile.mesh);
+		} else {
+			inst.mesh = mi->second;
+		}
+		inst.xform = Transform3D(); // heights are world positions (Terrain3D ignores its node transform)
+		inst.aabb = tile.aabb;
+		inst.key = instance_key(p_node, uint64_t(t));
+		inst.cast_shadow = true;
+		inst.materials = tile.materials;
+		r_snap.instances.push_back(std::move(inst));
+	}
 }
 
 void GoghotGIScene::_capture_request(const Ref<Material> &p_mat, const Ref<Mesh> &p_mesh) {
