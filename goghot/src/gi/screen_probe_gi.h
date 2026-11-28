@@ -74,7 +74,7 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	// Probe firefly spreading: radiance above this multiple of the 3x3 median is spread over 7x7 probes (0 = off).
 	float firefly_ratio = 4.0f;
 	// Probe radiance above this multiple of the 3x3 median is dropped (rare slivers of a very bright sky; 0 = off).
-	float firefly_clamp = 32.0f;
+	float firefly_clamp = 128.0f;
 	// Probe level ReSTIR (tier A; goghot/docs/restir_gi_design.md): temporal reuse of probe ray samples.
 	// restir_history caps a reservoir's history at this many frames' worth of candidates.
 	bool restir = false;
