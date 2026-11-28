@@ -52,7 +52,8 @@ layout(set = 0, binding = 0, std140) uniform Frame {
 	vec4 sky_sh[9]; // L2 spherical harmonics of the sky radiance (linear, world space), used when sky.w > 0.5
 	ivec4 ao_grid; // short-range AO: xy half resolution size, z enabled (tier A), w launch index where AO rays start
 	vec4 ao_params; // x strength (0 = off), y ray length in probe spacings, z stable frames, w max history frames
-	vec4 filter_params; // x: firefly_clamp (probe radiance above this x the 3x3 median is dropped, 0 = off)
+	vec4 filter_params; // x: firefly_clamp (probe radiance above this x the 3x3 median is dropped, 0 = off),
+	// y: ReSTIR active (tier A), z: ReSTIR history cap (x candidates per reservoir per frame)
 }
 fr;
 
@@ -230,6 +231,26 @@ vec2 ao_history(vec3 p, vec3 n, sampler2D ao_prev, sampler2D aux_prev) {
 	}
 	vec2 h = texelFetch(ao_prev, min(ppix / 2, fr.ao_grid.xy - 1), 0).rg;
 	return h.g > 0.0 ? h : vec2(1.0, 0.0);
+}
+
+// Probe level ReSTIR (goghot/docs/restir_gi_design.md). Every probe keeps RESTIR_R reservoirs; each
+// takes RESTIR_CAND of the probe's fresh rays as candidates (lanes r, r + 8, r + 16, r + 24: all strata)
+// and the same reservoir of the previous frame's probe on the same surface, shifted to the new origin
+// by reconnection (direction to the stored hit point, Jacobian of the distance and the hit's cosine).
+// Target function: luminance of the sample's radiance x cosine at the probe. A sample found once
+// (a small window, a crack, a small emitter) keeps being used instead of fading out of the history.
+const uint RESTIR_R = 32u;
+const uint RESTIR_CAND = 1u;
+struct Reservoir {
+	vec4 hit; // xyz: world hit point (kind 1) or world direction (kind 2: sky); w: M (candidate count)
+	vec4 nrm; // xyz: world normal at the hit; w: W (unbiased contribution weight)
+	vec4 rad; // rgb: radiance leaving the hit towards the probe; w: kind (0 none, 1 surface, 2 sky)
+};
+// Per probe ray hit record (2 vec4 per ray): [0] xyz world hit point or direction, w kind (as above);
+// [1] xyz world normal at the hit.
+
+float luminance(vec3 c) {
+	return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
 vec3 probe_ray_origin(Probe pr) {

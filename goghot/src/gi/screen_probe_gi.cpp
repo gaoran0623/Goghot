@@ -209,7 +209,7 @@ void GoghotScreenProbeGI::_free_sized() {
 		rd->free_rid(m);
 	}
 	hzb_mips.clear();
-	RID *rids[] = { &hzb, &probes, &counter, &adaptive_map, &rays, &ray_dirs, &guide[0], &guide[1], &guide_mapped, &radiance, &filtered, &sh, &sh_filtered, &resolved, &history[0], &history[1], &aux[0], &aux[1], &moments[0], &moments[1], &prev_color, &refl_rays, &refl_history[0], &refl_history[1], &ao_rays, &ao_hist[0], &ao_hist[1] };
+	RID *rids[] = { &hzb, &probes, &counter, &adaptive_map, &rays, &ray_dirs, &guide[0], &guide[1], &guide_mapped, &ray_hits, &reservoirs[0], &reservoirs[1], &radiance, &filtered, &sh, &sh_filtered, &resolved, &history[0], &history[1], &aux[0], &aux[1], &moments[0], &moments[1], &prev_color, &refl_rays, &refl_history[0], &refl_history[1], &ao_rays, &ao_hist[0], &ao_hist[1] };
 	for (RID *r : rids) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
@@ -299,6 +299,10 @@ void GoghotScreenProbeGI::_ensure_size(const Vector2i &p_size) {
 	probes = rd->storage_buffer_create(total_probes * 32);
 	rays = rd->storage_buffer_create(total_probes * 32 * 16);
 	ray_dirs = rd->storage_buffer_create(total_probes * 32 * 16);
+	ray_hits = rd->storage_buffer_create(total_probes * 32 * 32); // 2 vec4 per ray
+	for (int i = 0; i < 2; i++) {
+		reservoirs[i] = rd->storage_buffer_create(total_probes * 32 * 48); // RESTIR_R x Reservoir
+	}
 	// GUIDE_STRIDE / MAPPED_STRIDE vec4 per probe (gi_common.glsl: GUIDE_BINS / 4 + 2 and + 1).
 	guide[0] = rd->storage_buffer_create(total_probes * 10 * 16);
 	guide[1] = rd->storage_buffer_create(total_probes * 10 * 16);
@@ -538,6 +542,8 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	// Short-range AO rays follow the reflection rays in the world tracer launch (tier A only).
 	const bool ao_active = world_active && active_tier == TRACER_A && short_range_ao > 0.0f;
 	const uint32_t ao_ray_count = ao_active ? uint32_t(ao_size.x * ao_size.y) : 0u;
+	f.filter_params[1] = (restir && world_active && active_tier == TRACER_A) ? 1.0f : 0.0f; // ReSTIR needs the hit records
+	f.filter_params[2] = MAX(restir_history, 1.0f);
 	f.ao_grid[0] = ao_size.x;
 	f.ao_grid[1] = ao_size.y;
 	f.ao_grid[2] = ao_active ? 1 : 0;
@@ -607,6 +613,8 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(4, counter));
 		u.push_back(buf(5, rays));
 		u.push_back(buf(6, ray_dirs));
+		u.push_back(normal_u(7));
+		u.push_back(buf(8, ray_hits));
 		_dispatch(cl, PASS_TRACE, u, total_probes, 1);
 	}
 	if (reflections) { // Reflection rays (half resolution), screen trace
@@ -636,7 +644,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 			world.voxel_update(frame_ubo);
 			world.voxel_trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, launch);
 		} else {
-			world.trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, ao_rays, launch);
+			world.trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, ao_rays, ray_hits, launch);
 		}
 	}
 	rd->capture_timestamp("goghot_gather");
@@ -651,6 +659,10 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(6, guide_mapped));
 		u.push_back(buf(7, guide[ping]));
 		u.push_back(buf(8, sh));
+		u.push_back(buf(9, ray_hits));
+		u.push_back(buf(10, reservoirs[ping ^ 1]));
+		u.push_back(buf(11, reservoirs[ping]));
+		u.push_back(buf(12, guide[ping ^ 1]));
 		_dispatch(cl2, PASS_GATHER, u, (total_probes + 63) / 64, 1);
 	}
 	{ // Probe filter
@@ -893,6 +905,8 @@ void GoghotScreenProbeGI::_bind_methods() {
 	GOGHOT_BIND(Variant::BOOL, directional_probes, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::FLOAT, firefly_ratio, PROPERTY_HINT_RANGE, "0,32,0.1")
 	GOGHOT_BIND(Variant::FLOAT, firefly_clamp, PROPERTY_HINT_RANGE, "0,1024,1")
+	GOGHOT_BIND(Variant::BOOL, restir, PROPERTY_HINT_NONE, "")
+	GOGHOT_BIND(Variant::FLOAT, restir_history, PROPERTY_HINT_RANGE, "1,64,0.5")
 	GOGHOT_BIND(Variant::FLOAT, short_range_ao, PROPERTY_HINT_RANGE, "0,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, ao_radius, PROPERTY_HINT_RANGE, "0.25,8,0.05")
 	GOGHOT_BIND(Variant::INT, ao_stable_frames, PROPERTY_HINT_RANGE, "1,64,1")

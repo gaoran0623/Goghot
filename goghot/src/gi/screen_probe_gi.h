@@ -75,6 +75,10 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	float firefly_ratio = 4.0f;
 	// Probe radiance above this multiple of the 3x3 median is dropped (rare slivers of a very bright sky; 0 = off).
 	float firefly_clamp = 32.0f;
+	// Probe level ReSTIR (tier A; goghot/docs/restir_gi_design.md): temporal reuse of probe ray samples.
+	// restir_history caps a reservoir's history at this many frames' worth of candidates.
+	bool restir = false;
+	float restir_history = 20.0f;
 	// Short-range AO (tier A): strength (0 = off), ray length in probe spacings, history frames after which a
 	// texel traces one frame in four, history cap. Off by default: measured 2026-11-22 against Cycles it
 	// darkens contact areas the probes already darken (cornell_box FLIP 0.0547 -> 0.0621, indoor_window
@@ -127,6 +131,7 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	godot::Vector<godot::RID> hzb_mips;
 	godot::RID probes, counter, adaptive_map, rays, radiance, filtered;
 	godot::RID ray_dirs, guide[2], guide_mapped; // see gi_ray_sample.glsl
+	godot::RID ray_hits, reservoirs[2]; // ReSTIR (gi_common.glsl)
 	godot::RID sh, sh_filtered; // directional probes (SH_STRIDE vec4 per probe)
 	godot::RID ao_rays, ao_hist[2]; // short-range AO (half resolution)
 	godot::Vector2i ao_size;
@@ -210,6 +215,8 @@ public:
 	GOGHOT_PROP(bool, directional_probes)
 	GOGHOT_PROP(float, firefly_ratio)
 	GOGHOT_PROP(float, firefly_clamp)
+	GOGHOT_PROP(bool, restir)
+	GOGHOT_PROP(float, restir_history)
 	GOGHOT_PROP(float, short_range_ao)
 	GOGHOT_PROP(float, ao_radius)
 	GOGHOT_PROP(int, ao_stable_frames)

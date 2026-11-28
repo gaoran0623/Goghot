@@ -199,12 +199,17 @@ void main() {
 	vec3 dir = normalize(v2w * ray_dirs[ray_index].xyz);
 
 	vec3 radiance = sky_radiance(dir);
+	vec4 hit0 = vec4(dir, 2.0); // ReSTIR hit record: miss = sky direction
+	vec4 hit1 = vec4(0.0);
 	if (trace_hit(origin, dir)) {
 		if (hit.backface > 0.5) {
 			radiance = vec3(0.0);
+			hit0 = vec4(0.0);
 		} else {
 			vec3 p = origin + dir * hit.t;
 			vec3 n = hit.normal;
+			hit0 = vec4(p, 1.0);
+			hit1 = vec4(n, 0.0);
 			vec3 albedo = hit.albedo;
 			vec3 emission = hit.emission;
 			vec3 direct = direct_light(p, n);
@@ -240,4 +245,6 @@ void main() {
 		}
 	}
 	rays[ray_index] = vec4(radiance, 1.0);
+	ray_hits[ray_index * 2u] = hit0;
+	ray_hits[ray_index * 2u + 1u] = hit1;
 }
