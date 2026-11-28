@@ -37,6 +37,8 @@
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/classes/window.hpp>
+#include <godot_cpp/classes/shader.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
@@ -198,6 +200,44 @@ GIMaterial GoghotGIScene::_material_of(const Ref<Material> &p_mat) {
 				out.emission_multiply = bm->get_emission_operator() == BaseMaterial3D::EMISSION_OP_MULTIPLY;
 				out.emission_texture_average = _texture_stats(etex).average;
 			}
+		}
+	} else if (Ref<ShaderMaterial> sm = p_mat; sm.is_valid()) {
+		// ShaderMaterials that keep BaseMaterial3D's uniform names (a StandardMaterial3D converted to a
+		// shader, e.g. to add wind to its vertex()) are read like one: albedo, texture_albedo, alpha scissor.
+		// Anything else keeps the grey default (a real hit-material path would need a surface cache).
+		// Without this, foliage with a wind shader was traced as solid grey quads: every canopy a closed
+		// blob, black inside and under it.
+		const Ref<Shader> sh = sm->get_shader();
+		const String code = sh.is_valid() ? sh->get_code() : String();
+		// A uniform left at its shader default is not stored on the material: read the shader's default.
+		auto param = [&](const StringName &p_name) -> Variant {
+			Variant v = sm->get_shader_parameter(p_name);
+			if (v.get_type() == Variant::NIL && sh.is_valid()) {
+				v = RenderingServer::get_singleton()->shader_get_parameter_default(sh->get_rid(), p_name);
+			}
+			return v;
+		};
+		const Variant av = param("albedo");
+		if (av.get_type() == Variant::COLOR) {
+			const Color a = Color(av).srgb_to_linear();
+			out.albedo = Color(a.r, a.g, a.b);
+		}
+		Ref<Texture2D> tex = param("texture_albedo");
+		if (tex.is_valid()) {
+			out.albedo_texture = tex->get_rid();
+			const TextureStats st = _texture_stats(tex);
+			out.texture_average = st.average;
+			out.coverage = st.coverage_at_half;
+		}
+		// Alpha test only where the shader does one (its code, or a define selecting it in an include,
+		// names ALPHA_SCISSOR); the opaque variants of the same shader share the uniform but not the test.
+		const Variant sc = param("alpha_scissor_threshold");
+		if (sc.get_type() == Variant::FLOAT && code.contains("ALPHA_SCISSOR")) {
+			out.alpha_scissor = float(sc);
+		}
+		out.double_sided = code.contains("cull_disabled");
+		if (out.alpha_scissor < 0.0f) {
+			out.coverage = 1.0f;
 		}
 	}
 	return out;
