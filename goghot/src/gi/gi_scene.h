@@ -195,6 +195,18 @@ protected:
 	};
 	std::unordered_map<uint64_t, MMAggregate> mm_aggregates;
 	uint64_t update_frame = 0;
+	// Foliage thinning: alpha tested surfaces with many triangles (leaf cards) are traced as opaque
+	// geometry that keeps each triangle with probability = its alpha coverage (gi_scene.cpp, _thinned).
+	struct ThinEntry {
+		std::shared_ptr<const GIMeshCPU> mesh;
+		std::shared_ptr<const std::vector<GIMaterial>> src_mats, mats;
+	};
+	std::unordered_map<uint64_t, ThinEntry> thin_cache; // mesh id ^ material set
+	std::shared_ptr<const GIMeshCPU> thin_last_src; // memo of the last _thinned call (held: no address reuse)
+	std::shared_ptr<const std::vector<GIMaterial>> thin_last_src_mats;
+	ThinEntry thin_last;
+	std::unordered_map<uint64_t, std::pair<std::shared_ptr<const std::vector<uint8_t>>, godot::Vector2i>> alpha_masks; // texture RID id -> downsampled alpha
+	void _thinned(std::shared_ptr<const GIMeshCPU> &io_mesh, std::shared_ptr<const std::vector<GIMaterial>> &io_mats);
 	// One instance of p_mesh (materials: p_override, else the mesh's surface materials).
 	void _add_instance(GISceneSnapshot &r_snap, std::unordered_map<uint64_t, uint32_t> &r_mesh_index, const godot::Ref<godot::Mesh> &p_mesh,
 			const godot::Transform3D &p_xform, const godot::Ref<godot::Material> &p_override, uint64_t p_key, bool p_cast_shadow = true,

@@ -21,6 +21,7 @@
 #include <godot_cpp/classes/viewport.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/directional_light3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/image.hpp>
@@ -136,6 +137,16 @@ GoghotGIScene::TextureStats GoghotGIScene::_texture_stats(const Ref<Texture2D> &
 			img->decompress();
 		}
 		img->convert(Image::FORMAT_RGBA8);
+		{
+			Ref<Image> am = img->duplicate();
+			am->resize(MIN(am->get_width(), 128), MIN(am->get_height(), 128), Image::INTERPOLATE_BILINEAR);
+			auto a = std::make_shared<std::vector<uint8_t>>(size_t(am->get_width()) * am->get_height());
+			const PackedByteArray d = am->get_data();
+			for (size_t k = 0; k < a->size() && int64_t(k * 4 + 3) < d.size(); k++) {
+				(*a)[k] = d[int64_t(k * 4 + 3)];
+			}
+			alpha_masks[id] = { a, Vector2i(am->get_width(), am->get_height()) };
+		}
 		img->resize(MIN(img->get_width(), 64), MIN(img->get_height(), 64), Image::INTERPOLATE_BILINEAR);
 		double r = 0, g = 0, b = 0, wsum = 0, cov = 0;
 		const int n = img->get_width() * img->get_height();
@@ -325,12 +336,125 @@ bool GoghotGIScene::_culled(const AABB &p_world, const GIMeshCPU &p_cpu, const s
 	return p_world.get_longest_axis_size() < trace_min_size * d;
 }
 
+// Foliage thinning. Alpha tested geometry has to run the any-hit shader for every candidate triangle a
+// ray passes (the hardware cannot skip it), which made foliage cost about half of the world trace in a
+// forest. For GI only the amount of light a canopy blocks matters, not the shape of each leaf, so alpha
+// tested surfaces with many triangles (leaf cards, grass) are traced as opaque geometry that keeps each
+// triangle with probability = its alpha coverage (measured on a downsampled copy of the texture): the
+// average occlusion stays the same, the any-hit shader no longer runs. Few-triangle surfaces (a fence, a
+// grate) keep the exact per-pixel alpha test, where dropping whole triangles would be visible.
+static constexpr uint32_t THIN_MIN_TRIS = 256;
+
+void GoghotGIScene::_thinned(std::shared_ptr<const GIMeshCPU> &io_mesh, std::shared_ptr<const std::vector<GIMaterial>> &io_mats) {
+	static const bool off = OS::get_singleton()->get_environment("GOGHOT_NO_THIN") == "1";
+	if (off || !io_mesh || !io_mats) {
+		return;
+	}
+	// Consecutive calls for the same mesh and material set (the instances of one MultiMesh): last result.
+	if (io_mesh == thin_last_src && io_mats == thin_last_src_mats) {
+		if (thin_last.mesh) {
+			io_mesh = thin_last.mesh;
+			io_mats = thin_last.mats;
+		}
+		return;
+	}
+	thin_last_src = io_mesh;
+	thin_last_src_mats = io_mats;
+	thin_last = ThinEntry();
+	const GIMeshCPU &src = *io_mesh;
+	const std::vector<GIMaterial> &mats = *io_mats;
+	auto qualifies = [&](size_t p_s) {
+		if (p_s >= mats.size()) {
+			return false;
+		}
+		const GIMaterial &m = mats[p_s];
+		return m.alpha_scissor >= 0.0f && m.albedo_texture.is_valid() && m.opacity >= 1.0f && !m.front_only &&
+				src.surfaces[p_s].index_count / 3 >= THIN_MIN_TRIS && alpha_masks.count(m.albedo_texture.get_id());
+	};
+	bool any = false;
+	for (size_t s = 0; s < src.surfaces.size() && !any; s++) {
+		any = qualifies(s);
+	}
+	const uint64_t key = (src.id * 0x9E3779B97F4A7C15ull) ^ uint64_t(uintptr_t(io_mats.get()));
+	auto it = thin_cache.find(key);
+	if (it != thin_cache.end() && it->second.src_mats == io_mats && it->second.mesh) {
+		thin_last = it->second;
+		io_mesh = it->second.mesh;
+		io_mats = it->second.mats;
+		return;
+	}
+	auto out = std::make_shared<GIMeshCPU>();
+	out->id = 0x2000000000000000ull | (_stagger_key(key) & 0x1FFFFFFFFFFFFFFFull);
+	out->positions = src.positions;
+	out->normals = src.normals;
+	out->uvs = src.uvs;
+	auto omats = std::make_shared<std::vector<GIMaterial>>(mats);
+	for (size_t s = 0; s < src.surfaces.size(); s++) {
+		GIMeshCPU::Surface surf = src.surfaces[s];
+		const uint32_t ib = surf.index_base;
+		surf.index_base = uint32_t(out->indices.size());
+		if (!qualifies(s)) {
+			out->indices.insert(out->indices.end(), src.indices.begin() + ib, src.indices.begin() + ib + surf.index_count);
+		} else {
+			GIMaterial &m = (*omats)[s];
+			const auto &mask = alpha_masks[m.albedo_texture.get_id()];
+			const std::vector<uint8_t> &a = *mask.first;
+			const int w = mask.second.x, h = mask.second.y;
+			const uint8_t cut = uint8_t(CLAMP(m.alpha_scissor, 0.0f, 1.0f) * 255.0f);
+			for (uint32_t t = 0; t + 2 < surf.index_count; t += 3) {
+				const uint32_t i0 = src.indices[ib + t], i1 = src.indices[ib + t + 1], i2 = src.indices[ib + t + 2];
+				const float *u0 = &src.uvs[(surf.vertex_base + i0) * 2];
+				const float *u1 = &src.uvs[(surf.vertex_base + i1) * 2];
+				const float *u2 = &src.uvs[(surf.vertex_base + i2) * 2];
+				int solid = 0;
+				for (int si = 0; si < 4; si++) {
+					for (int sj = 0; sj < 4; sj++) {
+						float bu = (si + 0.5f) / 4.0f, bv = (sj + 0.5f) / 4.0f;
+						if (bu + bv > 1.0f) {
+							bu = 1.0f - bu;
+							bv = 1.0f - bv;
+						}
+						const float bw = 1.0f - bu - bv;
+						float x = u0[0] * bw + u1[0] * bu + u2[0] * bv;
+						float y = u0[1] * bw + u1[1] * bu + u2[1] * bv;
+						x -= Math::floor(x);
+						y -= Math::floor(y);
+						const int px = CLAMP(int(x * w), 0, w - 1), py = CLAMP(int(y * h), 0, h - 1);
+						solid += a[size_t(py) * w + px] >= cut ? 1 : 0;
+					}
+				}
+				const float keep = solid / 16.0f;
+				const float r = float(_stagger_key(src.id * 2654435761ull + s * 0x100000000ull + t) >> 40) / 16777216.0f;
+				if (r < keep) {
+					out->indices.insert(out->indices.end(), { i0, i1, i2 });
+				}
+			}
+			if (out->indices.size() == surf.index_base) { // keep the surface valid (a BLAS geometry needs a triangle)
+				out->indices.insert(out->indices.end(), src.indices.begin() + ib, src.indices.begin() + ib + 3);
+			}
+			m.alpha_scissor = -1.0f; // opaque: no any-hit
+			m.coverage = 1.0f; // the dropped triangles are the coverage now (voxel tier)
+		}
+		surf.index_count = uint32_t(out->indices.size()) - surf.index_base;
+		out->surfaces.push_back(surf);
+	}
+	if (thin_cache.size() > 4096) {
+		thin_cache.clear();
+	}
+	thin_cache[key] = { out, io_mats, omats };
+	thin_last = thin_cache[key];
+	io_mesh = out;
+	io_mats = omats;
+}
+
 void GoghotGIScene::_add_instance(GISceneSnapshot &r_snap, std::unordered_map<uint64_t, uint32_t> &r_mesh_index, const Ref<Mesh> &p_mesh,
 		const Transform3D &p_xform, const Ref<Material> &p_override, uint64_t p_key, bool p_cast_shadow, const std::shared_ptr<const std::vector<GIMaterial>> &p_materials) {
 	std::shared_ptr<const GIMeshCPU> m = _get_mesh(p_mesh);
 	if (!m || m->surfaces.empty()) {
 		return;
 	}
+	std::shared_ptr<const std::vector<GIMaterial>> mats = p_materials ? p_materials : _materials_of(p_mesh, *m, p_override, nullptr);
+	_thinned(m, mats);
 	auto it = r_mesh_index.find(m->id);
 	uint32_t mesh_index;
 	if (it == r_mesh_index.end()) {
@@ -342,7 +466,7 @@ void GoghotGIScene::_add_instance(GISceneSnapshot &r_snap, std::unordered_map<ui
 	}
 	GIInstance inst;
 	inst.aabb = p_xform.xform(p_mesh->get_aabb());
-	inst.materials = p_materials ? p_materials : _materials_of(p_mesh, *m, p_override, nullptr);
+	inst.materials = mats;
 	if (_culled(inst.aabb, *m, *inst.materials)) {
 		culled++;
 		inst.culled = true;
@@ -472,6 +596,10 @@ void GoghotGIScene::_notification(int p_what) {
 		node_records.clear();
 		_capture_free();
 		terrain_tiles.clear();
+		thin_cache.clear();
+		thin_last_src.reset();
+		thin_last_src_mats.reset();
+		thin_last = ThinEntry();
 	}
 }
 
@@ -508,6 +636,9 @@ bool GoghotGIScene::_collect_node(Node *p_node, GISceneSnapshot &r_snap, std::un
 				rec.cast_shadow = mi->get_cast_shadows_setting() != GeometryInstance3D::SHADOW_CASTING_SETTING_OFF;
 				rec.local_aabb = mi->get_aabb();
 				rec.materials = _materials_of(mesh, *m, Ref<Material>(), mi);
+				if (!rec.deformed) {
+					_thinned(rec.mesh, rec.materials);
+				}
 			}
 		}
 		if (!rec.off && mi->is_visible_in_tree()) {
@@ -577,7 +708,8 @@ bool GoghotGIScene::_collect_node(Node *p_node, GISceneSnapshot &r_snap, std::un
 			const int valid = MIN(count, stride > 0 ? int(buf.size() / stride) : 0);
 			const uint64_t src_tris = mcpu ? mcpu->indices.size() / 3 : 0;
 			if (mcpu && !mcpu->surfaces.empty() && valid >= MM_AGGREGATE_MIN && src_tris * uint64_t(valid) <= MM_AGGREGATE_MAX_TRIS) {
-				const auto mats = _materials_of(mm->get_mesh(), *mcpu, over, nullptr);
+				auto mats = _materials_of(mm->get_mesh(), *mcpu, over, nullptr);
+				_thinned(mcpu, mats);
 				MMAggregate &ag = mm_aggregates[mm->get_rid().get_id()];
 				if (mc.frame == update_frame || !ag.mesh || ag.src_mesh != mcpu->id) { // buffer (re)read this frame: re-merge if it changed
 					uint64_t h = 1469598103934665603ull ^ uint64_t(valid);
