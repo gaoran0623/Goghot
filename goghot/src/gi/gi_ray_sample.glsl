@@ -37,7 +37,7 @@ void main() {
 	if (lane < 9u) {
 		s_nb[lane] = 0u;
 		s_nsum[lane] = 0.0;
-		if (pr.pos.w > 0.5 && fr.has_history != 0 && fr.guide_enabled != 0) {
+		if (pr.pos.w > 0.5 && fr.has_history != 0 && (fr.guide_enabled != 0 || fr.filter_params.y > 0.5)) {
 			vec4 pc = fr.prev_proj * (fr.cur_to_prev_view * vec4(pr.pos.xyz, 1.0));
 			if (pc.w > 0.0) {
 				vec2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
@@ -69,6 +69,7 @@ void main() {
 	for (uint m = 0u; m < 9u; m++) {
 		valid = valid || s_nb[m] != 0u;
 	}
+	valid = valid && fr.guide_enabled != 0; // (the search also runs for ReSTIR's previous probe)
 	for (uint e = 0u; e < BINS_PER_LANE; e++) {
 		uint c = lane * BINS_PER_LANE + e;
 		float pooled = 0.0;
@@ -85,7 +86,8 @@ void main() {
 	if (lane < GUIDE_VEC4) {
 		mapped[probe_index * MAPPED_STRIDE + lane] = s_nb[4] != 0u ? guide_prev[(s_nb[4] - 1u) * GUIDE_STRIDE + lane] : vec4(0.0);
 	} else if (lane == GUIDE_VEC4) {
-		mapped[probe_index * MAPPED_STRIDE + GUIDE_VEC4] = vec4(0.0, s_nb[4] != 0u ? 1.0 : 0.0, 0.0, 0.0);
+		// x: previous probe index + 1 (0: none; ReSTIR temporal reuse), y: guide valid
+		mapped[probe_index * MAPPED_STRIDE + GUIDE_VEC4] = vec4(float(s_nb[4]), s_nb[4] != 0u && fr.guide_enabled != 0 ? 1.0 : 0.0, 0.0, 0.0);
 	}
 	barrier();
 	if (lane == 0u) {
