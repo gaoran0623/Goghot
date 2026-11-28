@@ -10,6 +10,7 @@
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/core/math.hpp>
 #include <godot_cpp/classes/panorama_sky_material.hpp>
@@ -106,6 +107,29 @@ void PotatoEaterGI::_apply_quality() {
 			gi->set_fog_resolution(48);
 			break;
 	}
+	_apply_project_settings();
+}
+
+// Project-wide overrides of GI effect properties: a Project Settings entry "goghot/gi/<property>" (any
+// property of GoghotScreenProbeGI, e.g. goghot/gi/restir) is applied on top of the quality preset. This
+// is how the Environment GI (no node to edit) is tuned per project.
+void PotatoEaterGI::_apply_project_settings() {
+	ProjectSettings *ps = ProjectSettings::get_singleton();
+	if (gi.is_null() || ps == nullptr) {
+		return;
+	}
+	TypedArray<Dictionary> props = gi->get_property_list();
+	for (int i = 0; i < props.size(); i++) {
+		const String name = Dictionary(props[i])["name"];
+		const String key = "goghot/gi/" + name;
+		if (!name.is_empty() && ps->has_setting(key)) {
+			gi->set(name, ps->get_setting(key));
+		}
+	}
+}
+
+void PotatoEaterGI::_on_settings_changed() {
+	applied_quality = -1; // re-apply the preset and the overrides on the next frame
 }
 
 void PotatoEaterGI::_sync_effects() {
@@ -464,10 +488,22 @@ void PotatoEaterGI::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_READY:
 			set_process(true);
+			if (ProjectSettings *ps = ProjectSettings::get_singleton()) {
+				const Callable cb = callable_mp(this, &PotatoEaterGI::_on_settings_changed);
+				if (!ps->is_connected("settings_changed", cb)) {
+					ps->connect("settings_changed", cb);
+				}
+			}
 			break;
 		case NOTIFICATION_EXIT_TREE:
 			_detach();
 			_register_effects(false);
+			if (ProjectSettings *ps = ProjectSettings::get_singleton()) {
+				const Callable cb = callable_mp(this, &PotatoEaterGI::_on_settings_changed);
+				if (ps->is_connected("settings_changed", cb)) {
+					ps->disconnect("settings_changed", cb);
+				}
+			}
 			break;
 	}
 }

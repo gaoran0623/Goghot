@@ -83,6 +83,8 @@ private:
 	void _detach();
 	void _sync_effects();
 	void _apply_quality();
+	void _apply_project_settings();
+	void _on_settings_changed();
 	// Panorama SH (unscaled) cached per panorama texture: the image readback and resize are slow.
 	mutable uint64_t pano_sh_id = 0;
 	mutable godot::PackedColorArray pano_sh;
