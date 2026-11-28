@@ -1,0 +1,278 @@
+{
+	"description": "Closed room lit only by a bright sky through a 0.4 m window and a 4 cm slit (no lights, no sun). Tests small bright openings: probe fireflies, noise, energy kept (ReSTIR step 0).",
+	"sky": {
+		"color": [
+			24,
+			28,
+			36
+		]
+	},
+	"materials": {
+		"white": {
+			"albedo": [
+				0.7,
+				0.7,
+				0.7
+			]
+		},
+		"floor": {
+			"albedo": [
+				0.45,
+				0.3,
+				0.2
+			]
+		},
+		"grass": {
+			"albedo": [
+				0.15,
+				0.3,
+				0.08
+			]
+		},
+		"concrete": {
+			"albedo": [
+				0.5,
+				0.5,
+				0.48
+			]
+		},
+		"blue": {
+			"albedo": [
+				0.1,
+				0.2,
+				0.6
+			]
+		}
+	},
+	"objects": [
+		{
+			"type": "box",
+			"center": [
+				0,
+				-0.1,
+				0
+			],
+			"size": [
+				6.4,
+				0.2,
+				6.4
+			],
+			"material": "floor"
+		},
+		{
+			"type": "box",
+			"center": [
+				0,
+				3.1,
+				0
+			],
+			"size": [
+				6.4,
+				0.2,
+				6.4
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				0,
+				1.5,
+				3.1
+			],
+			"size": [
+				6,
+				3,
+				0.2
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				-3.1,
+				1.5,
+				0
+			],
+			"size": [
+				0.2,
+				3,
+				6
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				3.1,
+				0.7,
+				0
+			],
+			"size": [
+				0.2,
+				1.4,
+				6
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				3.1,
+				2.4,
+				0
+			],
+			"size": [
+				0.2,
+				1.2,
+				6
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				3.1,
+				1.6,
+				-2.1
+			],
+			"size": [
+				0.2,
+				0.4,
+				1.8
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				3.1,
+				1.6,
+				1.1
+			],
+			"size": [
+				0.2,
+				0.4,
+				3.8
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				-0.76,
+				1.5,
+				-3.1
+			],
+			"size": [
+				4.48,
+				3,
+				0.2
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				2.26,
+				1.5,
+				-3.1
+			],
+			"size": [
+				1.48,
+				3,
+				0.2
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				1.5,
+				0.3,
+				-3.1
+			],
+			"size": [
+				0.04,
+				0.6,
+				0.2
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				1.5,
+				2.6,
+				-3.1
+			],
+			"size": [
+				0.04,
+				0.8,
+				0.2
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				0,
+				-0.3,
+				0
+			],
+			"size": [
+				60,
+				0.1,
+				60
+			],
+			"material": "grass"
+		},
+		{
+			"type": "box",
+			"center": [
+				-1,
+				0.4,
+				1
+			],
+			"size": [
+				1.2,
+				0.8,
+				0.8
+			],
+			"material": "blue"
+		}
+	],
+	"lights": [],
+	"camera": {
+		"fov_y": 60,
+		"hold_frames": 30,
+		"path": [
+			{
+				"position": [
+					1.5,
+					1.6,
+					-1.5
+				],
+				"target": [
+					-3,
+					1.2,
+					1.5
+				],
+				"frames": 0
+			},
+			{
+				"position": [
+					0.5,
+					1.5,
+					-2.2
+				],
+				"target": [
+					-2,
+					1.2,
+					3
+				],
+				"frames": 60
+			}
+		]
+	}
+}
