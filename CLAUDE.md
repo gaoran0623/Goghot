@@ -30,7 +30,7 @@
   13. 退出时崩溃：脚本语言结束前先让 RenderingDevice 跑完并释放挂起的异步下载回调（常是 GDScript lambda，原来在显示服务器释放时才销毁，GDScript 已结束 → 崩溃；`main/main.cpp`、`rendering_device`；不属于 GI，2026-11-29 用户要求）
   14. Goghot 曝光取代相机自带自动曝光：扩展登记的 GI 效果含曝光时（`RenderingServer.goghot_gi_set_replaces_auto_exposure`），开了 Goghot GI 的视图跳过 CameraAttributes 的自动曝光，其余视图不变（`renderer_scene_render_rd`、两个 RD 渲染器；2026-11-29 用户同意）
 - **主体全部放在 GDExtension**（仓库根目录 `goghot/`）：探针、追踪、缓存、降噪、曝光。
-- 编辑器工具是 GDScript 插件 `goghot/plugin/`（装到项目的 `addons/goghot/`，和 GDExtension 同目录）：检查器里"Bake Impostor"按钮一键烘焙八面体 impostor（远景植被 LOD，不属于 GI；2026-11-28 用户要求）
+- 编辑器工具是 GDScript 插件 `goghot/plugin/`（装到项目的 `addons/goghot/`，和 GDExtension 同目录）：检查器里"Bake Impostor"按钮一键烘焙八面体 impostor（远景植被 LOD，不属于 GI；2026-11-28 用户要求）；模型导入面板勾 goghot/impostor 即导入时自动烘焙（模型旁的 `<模型>_impostor/` 文件夹是开关，编辑器启动时补导入）；卡片为轮廓条带（2026-11-29）
 - commit 前缀：引擎补丁用 `[engine]`，扩展用 `[goghot]`，二者不混在同一个 commit。
 - 不向上游提交 PR（Godot 不接受 AI 生成代码）。
 

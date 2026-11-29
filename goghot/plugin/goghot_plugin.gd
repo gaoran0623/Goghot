@@ -1,9 +1,14 @@
 @tool
 extends EditorPlugin
-## Goghot editor tools: "Bake Impostor" in the inspector (impostor/).
+## Goghot editor tools: "Bake Impostor" in the inspector, impostors on model import (impostor/),
+## Goghot exposure settings.
 
 const Baker := preload("impostor/impostor_baker.gd")
+const ImportPlugin := preload("impostor/impostor_import.gd")
 var inspector: EditorInspectorPlugin
+var importer: EditorScenePostImportPlugin
+var _bake_queue: Array = [] # [model path, impostor dir, model modified time]
+var _baking := false
 
 
 func _enter_tree() -> void:
@@ -19,6 +24,61 @@ func _enter_tree() -> void:
 	inspector = preload("impostor/impostor_inspector.gd").new()
 	inspector.undo = get_undo_redo()
 	add_inspector_plugin(inspector)
+	importer = ImportPlugin.new()
+	importer.plugin = self
+	add_scene_post_import_plugin(importer)
+	_reimport_pending.call_deferred()
+
+
+## Models imported before this plugin was loaded (editor start) lack their impostor: reimport them.
+func _reimport_pending() -> void:
+	var fs := EditorInterface.get_resource_filesystem()
+	while fs.is_scanning():
+		await get_tree().process_frame
+	var models := PackedStringArray()
+	ImportPlugin.pending_models(fs.get_filesystem(), models)
+	if not models.is_empty():
+		print("Goghot impostor: reimporting %s" % ", ".join(models))
+		fs.reimport_files(models)
+
+## Called by the import plugin: bake the impostor of an imported model after the import, then
+## reimport it (the import then attaches the impostor). One at a time.
+func queue_impostor_bake(p_path: String, p_dir: String, p_time: int) -> void:
+	for j in _bake_queue:
+		if j[0] == p_path:
+			return
+	_bake_queue.append([p_path, p_dir, p_time])
+	if not _baking:
+		_run_bake_queue.call_deferred()
+
+
+func _run_bake_queue() -> void:
+	_baking = true
+	while not _bake_queue.is_empty():
+		var job: Array = _bake_queue.pop_front()
+		# wait for the import that queued it to finish (the imported scene must be loadable)
+		var fs := EditorInterface.get_resource_filesystem()
+		while fs.is_scanning():
+			await get_tree().process_frame
+		await get_tree().process_frame
+		var ps := ResourceLoader.load(job[0], "", ResourceLoader.CACHE_MODE_REPLACE) as PackedScene
+		if ps == null:
+			push_warning("Goghot impostor: cannot load %s" % job[0])
+			continue
+		var inst := ps.instantiate() as Node3D
+		if inst == null:
+			continue
+		print("Goghot impostor: baking %s" % job[0])
+		var r: Dictionary = await Baker.bake_parts(Baker.collect_parts(inst), job[1])
+		inst.free()
+		if r.is_empty():
+			continue
+		var mat: ShaderMaterial = r.material
+		mat.set_meta(ImportPlugin.META_SOURCE_TIME, job[2])
+		ResourceSaver.save(mat, job[1].path_join("material.tres"))
+		fs.update_file(job[1].path_join("material.tres"))
+		fs.reimport_files(PackedStringArray([job[0]]))
+	_baking = false
 
 
 ## Goghot histogram exposure (Environment GI): "goghot/exposure/enabled" and every tunable property of
@@ -62,4 +122,5 @@ func _register_exposure_settings() -> void:
 
 
 func _exit_tree() -> void:
+	remove_scene_post_import_plugin(importer)
 	remove_inspector_plugin(inspector)
