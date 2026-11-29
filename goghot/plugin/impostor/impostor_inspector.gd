@@ -57,6 +57,15 @@ func _bake(node: Node3D, b: Button, info: Label) -> void:
 		undo.add_undo_property(old, "material_override", old.material_override)
 		undo.add_do_property(old, "visibility_range_begin", d)
 		undo.add_undo_property(old, "visibility_range_begin", old.visibility_range_begin)
+		# card mesh (strip card when the bake has strips): on the MultiMesh, or the MeshInstance3D
+		var card: Mesh = Baker.strip_mesh() if r.get("strips") != null else QuadMesh.new()
+		if old is MultiMeshInstance3D and (old as MultiMeshInstance3D).multimesh:
+			var mm := (old as MultiMeshInstance3D).multimesh
+			undo.add_do_property(mm, "mesh", card)
+			undo.add_undo_property(mm, "mesh", mm.mesh)
+		elif old is MeshInstance3D:
+			undo.add_do_property(old, "mesh", card)
+			undo.add_undo_property(old, "mesh", (old as MeshInstance3D).mesh)
 	else:
 		var gi := Baker.make_impostor_node(node, r)
 		var parent: Node = node.get_parent() if node is MultiMeshInstance3D else node

@@ -3,7 +3,9 @@ shader_type spatial;
 // A camera-facing quad: the three atlas frames nearest to the view direction (hemi-octahedral grid,
 // frames x frames views over the upper hemisphere) are reprojected onto the quad and blended, with
 // the baked normals lit as usual. In the shadow pass (orthographic) it faces the light, so far shadows
-// have the right outline. Use a 1x1 QuadMesh; the instance transform is the original object's transform.
+// have the right outline. Card: a 1x1 QuadMesh, or (baked strips) GoghotImpostorBaker.strip_mesh(): 8
+// horizontal strips whose edges follow the outline of the three blended views, so the transparent
+// surroundings are never shaded. The instance transform is the original object's transform.
 // Set custom_aabb on the instance (the vertices move in the shader).
 render_mode cull_disabled, world_vertex_coords;
 
@@ -16,6 +18,9 @@ uniform float alpha_cut : hint_range(0.0, 1.0) = 0.5;
 uniform float roughness : hint_range(0.0, 1.0) = 0.9;
 uniform float specular : hint_range(0.0, 1.0) = 0.2;
 uniform float transmission : hint_range(0.0, 1.0) = 0.0;
+// Silhouette strips: x = view index (j * frames + i), y = strip from the top; R/G = left/right edge (0..1).
+uniform bool use_strips = false;
+uniform sampler2D strip_edges : filter_nearest, repeat_disable;
 
 varying flat ivec2 f0;
 varying flat ivec2 f1;
@@ -70,13 +75,8 @@ void vertex() {
 	vec3 r;
 	vec3 u;
 	frame_basis(to_cam, r, u);
-	vec2 q = vec2(UV.x - 0.5, 0.5 - UV.y) * 2.0;
-	vec3 pw = c + (r * q.x + u * q.y) * radius_local * s;
-	VERTEX = pw;
-	NORMAL = to_cam;
-	TANGENT = r;
-	BINORMAL = u;
 
+	// The three atlas views around the view direction (object space).
 	mat3 inv = inverse(mat3(MODEL_MATRIX));
 	vec3 v = inv * to_cam;
 	v.y = max(v.y, 0.0);
@@ -94,6 +94,29 @@ void vertex() {
 	}
 	f1 = ib + ivec2(1, 0);
 	f2 = ib + ivec2(0, 1);
+
+	vec2 card = UV;
+	if (use_strips) {
+		// This vertex's strip, cut to the union of the three views' edges in that row. Above ~30 degrees
+		// the views turn against each other around the view axis and their rows no longer line up with
+		// the card's: widen back to the full card between 25 and 35 degrees.
+		int k = int(UV2.x + 0.5);
+		vec2 e0 = texelFetch(strip_edges, ivec2(f0.y * frames + f0.x, k), 0).rg;
+		vec2 e1 = texelFetch(strip_edges, ivec2(f1.y * frames + f1.x, k), 0).rg;
+		vec2 e2 = texelFetch(strip_edges, ivec2(f2.y * frames + f2.x, k), 0).rg;
+		float left = min(e0.x, min(e1.x, e2.x));
+		float right = max(e0.y, max(e1.y, e2.y));
+		float wide = smoothstep(0.42, 0.57, v.y); // sin 25 deg .. sin 35 deg
+		left = mix(left, 0.0, wide);
+		right = mix(right, 1.0, wide);
+		card.x = left < right ? mix(left, right, UV.x) : 0.5; // empty row: collapsed, nothing drawn
+	}
+	vec2 q = vec2(card.x - 0.5, 0.5 - card.y) * 2.0;
+	vec3 pw = c + (r * q.x + u * q.y) * radius_local * s;
+	VERTEX = pw;
+	NORMAL = to_cam;
+	TANGENT = r;
+	BINORMAL = u;
 
 	vec3 p = inv * (pw - c);
 	vec3 dir = ortho ? -v : normalize(inv * (pw - CAMERA_POSITION_WORLD));

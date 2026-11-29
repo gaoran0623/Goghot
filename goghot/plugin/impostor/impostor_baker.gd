@@ -185,6 +185,9 @@ static func bake_parts(parts: Array, p_dir: String, p_frames: int = -1, p_frame_
 	OS.low_processor_usage_mode = false
 
 	var atl := [Image.create(px * nf, px * nf, false, Image.FORMAT_RGBA8), Image.create(px * nf, px * nf, false, Image.FORMAT_RGBA8)]
+	# Silhouette strips: per view, the left / right edge of the covered pixels in each of STRIPS rows
+	# (x = view index, y = row from the top; R = left, G = right, in 0..1 of the card width).
+	var strips := Image.create(nf * nf, STRIPS, false, Image.FORMAT_RGF)
 	for j in nf:
 		for i in nf:
 			var e := Vector2(i, j) / float(nf - 1) * 2.0 - Vector2.ONE
@@ -202,6 +205,8 @@ static func bake_parts(parts: Array, p_dir: String, p_frames: int = -1, p_frame_
 				var img := vp.get_texture().get_image()
 				img.convert(Image.FORMAT_RGBA8)
 				(atl[mode] as Image).blit_rect(img, Rect2i(0, 0, px, px), Vector2i(i * px, j * px))
+				if mode == 0:
+					_strip_edges(img, px, strips, j * nf + i)
 	vp.queue_free()
 	OS.low_processor_usage_mode = low
 
@@ -211,13 +216,15 @@ static func bake_parts(parts: Array, p_dir: String, p_frames: int = -1, p_frame_
 		img.generate_mipmaps()
 		img.compress(Image.COMPRESS_S3TC, Image.COMPRESS_SOURCE_SRGB if mode == 0 else Image.COMPRESS_SOURCE_GENERIC)
 		texs.append(ImageTexture.create_from_image(img))
-	var res := {"albedo": texs[0], "normal_depth": texs[1], "center": center, "radius": radius, "aabb": bd[2], "frames": nf}
+	var res := {"albedo": texs[0], "normal_depth": texs[1], "strips": ImageTexture.create_from_image(strips), "center": center, "radius": radius, "aabb": bd[2], "frames": nf}
 	if p_dir != "":
 		DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(p_dir))
 		ResourceSaver.save(texs[0], p_dir.path_join("albedo.res"))
 		ResourceSaver.save(texs[1], p_dir.path_join("normal_depth.res"))
+		ResourceSaver.save(res.strips, p_dir.path_join("strips.res"))
 		res.albedo = ResourceLoader.load(p_dir.path_join("albedo.res"), "", ResourceLoader.CACHE_MODE_REPLACE)
 		res.normal_depth = ResourceLoader.load(p_dir.path_join("normal_depth.res"), "", ResourceLoader.CACHE_MODE_REPLACE)
+		res.strips = ResourceLoader.load(p_dir.path_join("strips.res"), "", ResourceLoader.CACHE_MODE_REPLACE)
 	var mat := material(res)
 	if p_dir != "":
 		var mp := p_dir.path_join("material.tres")
@@ -225,6 +232,67 @@ static func bake_parts(parts: Array, p_dir: String, p_frames: int = -1, p_frame_
 		mat = ResourceLoader.load(mp, "", ResourceLoader.CACHE_MODE_REPLACE)
 	res.material = mat
 	return res
+
+
+## Silhouette strips (impostor.gdshader): the card is STRIPS horizontal strips cut to the outline of
+## the views, so the transparent surroundings are never shaded (about half the pixels of a full card).
+const STRIPS := 8
+const STRIP_STEPS := 32.0 # edges snap outward to 1/32 of the card width, plus one step of margin
+
+
+## Row edges of one captured view (alpha > ~2 %), into strips at column p_index.
+static func _strip_edges(img: Image, px: int, strips: Image, p_index: int) -> void:
+	var data := img.get_data() # RGBA8
+	var rows_per := px / STRIPS
+	for k in STRIPS:
+		var lo := px
+		var hi := -1
+		for y in range(k * rows_per, (k + 1) * rows_per, 2):
+			var row := y * px * 4
+			var x := 0
+			while x < lo: # leftmost covered pixel
+				if data[row + x * 4 + 3] > 5:
+					lo = x
+					break
+				x += 1
+			x = px - 1
+			while x > hi: # rightmost
+				if data[row + x * 4 + 3] > 5:
+					hi = x
+					break
+				x -= 1
+		var l := 1.0
+		var r := 0.0
+		if hi >= lo:
+			l = clampf((floorf(float(lo) / px * STRIP_STEPS) - 1.0) / STRIP_STEPS, 0.0, 1.0)
+			r = clampf((ceilf(float(hi + 1) / px * STRIP_STEPS) + 1.0) / STRIP_STEPS, 0.0, 1.0)
+		strips.set_pixel(p_index, k, Color(l, r, 0.0))
+
+
+## The strip card: STRIPS strips of 4 vertices. UV = (side 0/1, card v 0 top..1 bottom), UV2.x = strip
+## (the shader places every vertex; the positions only give the mesh a size).
+static func strip_mesh() -> ArrayMesh:
+	var pos := PackedVector3Array()
+	var uv := PackedVector2Array()
+	var uv2 := PackedVector2Array()
+	var idx := PackedInt32Array()
+	for k in STRIPS:
+		var first := pos.size()
+		for corner in [[0, 0], [1, 0], [0, 1], [1, 1]]:
+			var v := float(k + corner[1]) / STRIPS
+			pos.append(Vector3(corner[0] - 0.5, 0.5 - v, 0.0))
+			uv.append(Vector2(corner[0], v))
+			uv2.append(Vector2(k, 0))
+		idx.append_array([first, first + 1, first + 2, first + 1, first + 3, first + 2])
+	var arr := []
+	arr.resize(Mesh.ARRAY_MAX)
+	arr[Mesh.ARRAY_VERTEX] = pos
+	arr[Mesh.ARRAY_TEX_UV] = uv
+	arr[Mesh.ARRAY_TEX_UV2] = uv2
+	arr[Mesh.ARRAY_INDEX] = idx
+	var m := ArrayMesh.new()
+	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
+	return m
 
 
 static func _hemi_decode(e: Vector2) -> Vector3:
@@ -240,6 +308,9 @@ static func material(r: Dictionary) -> ShaderMaterial:
 	m.set_shader_parameter("frames", r.frames)
 	m.set_shader_parameter("center_local", r.center)
 	m.set_shader_parameter("radius_local", r.radius)
+	if r.get("strips") != null:
+		m.set_shader_parameter("strip_edges", r.strips)
+		m.set_shader_parameter("use_strips", true)
 	return m
 
 
@@ -287,7 +358,7 @@ static func find_impostor(p_node: Node3D) -> GeometryInstance3D:
 
 ## The impostor node for p_node (not added to the tree yet).
 static func make_impostor_node(p_node: Node3D, r: Dictionary) -> GeometryInstance3D:
-	var quad := QuadMesh.new()
+	var quad: Mesh = strip_mesh() if r.get("strips") != null else QuadMesh.new()
 	var gi: GeometryInstance3D
 	if p_node is MultiMeshInstance3D:
 		var src := (p_node as MultiMeshInstance3D).multimesh
@@ -323,6 +394,15 @@ static func make_impostor_node(p_node: Node3D, r: Dictionary) -> GeometryInstanc
 	return gi
 
 
+## Rebake: give an existing impostor node the card mesh that matches r (strip card when it has strips).
+static func set_card_mesh(gi: GeometryInstance3D, r: Dictionary) -> void:
+	var m: Mesh = strip_mesh() if r.get("strips") != null else QuadMesh.new()
+	if gi is MultiMeshInstance3D and (gi as MultiMeshInstance3D).multimesh:
+		(gi as MultiMeshInstance3D).multimesh.mesh = m
+	elif gi is MeshInstance3D:
+		(gi as MeshInstance3D).mesh = m
+
+
 ## Geometry the impostor replaces (gets visibility_range_end = switch distance). No fade margin:
 ## a visibility fade moves alpha-tested foliage to the transparent pass, which is far slower.
 static func replaced_geometry(p_node: Node3D) -> Array[GeometryInstance3D]:
@@ -349,6 +429,7 @@ static func apply(p_node: Node3D, p_dir: String = "") -> Dictionary:
 	var old := find_impostor(p_node)
 	if old:
 		old.material_override = r.material
+		set_card_mesh(old, r)
 		old.visibility_range_begin = d
 	else:
 		var gi := make_impostor_node(p_node, r)
