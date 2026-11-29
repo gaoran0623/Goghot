@@ -898,6 +898,7 @@ public:
 	FUNC1RC(bool, environment_get_goghot_gi_enabled, RID)
 	FUNC1RC(int, environment_get_goghot_gi_quality, RID)
 	FUNC1(goghot_gi_set_effects, const Vector<RID> &)
+	FUNC1(goghot_gi_set_replaces_auto_exposure, bool)
 
 	FUNC11(environment_set_sdfgi, RID, bool, int, float, RSE::EnvironmentSDFGIYScale, bool, float, bool, float, float, float)
 	FUNC1(environment_set_sdfgi_ray_count, RSE::EnvironmentSDFGIRayCount)

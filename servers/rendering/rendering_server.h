@@ -713,6 +713,8 @@ public:
 	virtual bool environment_get_goghot_gi_enabled(RID p_env) const = 0;
 	virtual int environment_get_goghot_gi_quality(RID p_env) const = 0;
 	virtual void goghot_gi_set_effects(const Vector<RID> &p_effects) = 0;
+	// The registered effects include an auto exposure: views that get them skip the camera attributes' auto exposure.
+	virtual void goghot_gi_set_replaces_auto_exposure(bool p_enable) = 0;
 	void _goghot_gi_set_effects(const TypedArray<RID> &p_effects);
 
 	virtual Ref<Image> environment_bake_panorama(RID p_env, bool p_bake_irradiance, const Size2i &p_size) = 0;

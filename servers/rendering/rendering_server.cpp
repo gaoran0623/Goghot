@@ -3119,6 +3119,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_get_goghot_gi_enabled", "env"), &RenderingServer::environment_get_goghot_gi_enabled);
 	ClassDB::bind_method(D_METHOD("environment_get_goghot_gi_quality", "env"), &RenderingServer::environment_get_goghot_gi_quality);
 	ClassDB::bind_method(D_METHOD("goghot_gi_set_effects", "effects"), &RenderingServer::_goghot_gi_set_effects);
+	ClassDB::bind_method(D_METHOD("goghot_gi_set_replaces_auto_exposure", "enable"), &RenderingServer::goghot_gi_set_replaces_auto_exposure);
 
 	ClassDB::bind_method(D_METHOD("environment_bake_panorama", "environment", "bake_irradiance", "size"), &RenderingServer::environment_bake_panorama);
 

@@ -2590,7 +2590,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			rb_data->ensure_fsr2(fsr2_effect);
 
 			RID exposure;
-			if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
+			if (_uses_auto_exposure(p_render_data)) {
 				exposure = luminance->get_current_luminance_buffer(rb);
 			}
 
@@ -2637,7 +2637,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			bool reset = rb_data->ensure_mfx_temporal(mfx_temporal_effect);
 
 			RID exposure;
-			if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
+			if (_uses_auto_exposure(p_render_data)) {
 				exposure = luminance->get_current_luminance_buffer(rb);
 			}
 

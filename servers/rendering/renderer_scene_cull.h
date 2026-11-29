@@ -1311,6 +1311,7 @@ public:
 	PASS1RC(bool, environment_get_goghot_gi_enabled, RID)
 	PASS1RC(int, environment_get_goghot_gi_quality, RID)
 	PASS1(goghot_gi_set_effects, const Vector<RID> &)
+	PASS1(goghot_gi_set_replaces_auto_exposure, bool)
 
 	// Depth Fog
 	PASS4(environment_set_fog_depth, RID, float, float, float)
