@@ -645,6 +645,13 @@ bool GIWorldTracer::update_scene(const GISceneSnapshot &p_snap, bool p_deformed,
 			deformed_count++;
 		}
 	}
+	uint64_t utris = 0, uverts = 0;
+	for (const auto &m : p_snap.meshes) {
+		utris += m->indices.size() / 3;
+		uverts += m->positions.size() / 3;
+	}
+	stats.unique_triangles = utris;
+	stats.unique_vertices = uverts;
 	stats.surfaces = surfaces;
 	stats.triangles = tris;
 	stats.deformed = deformed_count;

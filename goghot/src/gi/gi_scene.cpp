@@ -52,6 +52,8 @@ static constexpr uint64_t MM_REFRESH_FRAMES = 60;
 static constexpr uint64_t NODE_REFRESH_FRAMES = 30; // per node attribute refresh period (staggered)
 static constexpr uint32_t NODE_SLICE_FRAMES = 16; // static nodes re-read every 16 frames (staggered)
 static constexpr uint32_t FEED_SLICE_FRAMES = 240; // with the engine feed: safety re-read of unchanged nodes
+// Ray tracing fallback mesh: largest LOD error allowed, relative to the mesh's longest axis (_get_mesh).
+static constexpr float FALLBACK_ERROR = 0.02f; // GOGHOT_FALLBACK_ERROR overrides (0 = full meshes)
 static constexpr int MM_AGGREGATE_MIN = 32; // MultiMeshes with at least this many instances are merged
 static constexpr uint64_t MM_AGGREGATE_MAX_TRIS = 8000000; // ... unless the merged mesh would exceed this
 
@@ -80,6 +82,10 @@ std::shared_ptr<const GIMeshCPU> GoghotGIScene::_get_mesh(const Ref<Resource> &p
 		return it->second;
 	}
 	new_meshes++;
+	static const float fallback_error = []() {
+		const String e = OS::get_singleton()->get_environment("GOGHOT_FALLBACK_ERROR");
+		return e.is_empty() ? FALLBACK_ERROR : float(e.to_float());
+	}();
 	auto m = std::make_shared<GIMeshCPU>();
 	m->id = id;
 	for (int s = 0; s < mesh->get_surface_count(); s++) {
@@ -104,6 +110,35 @@ std::shared_ptr<const GIMeshCPU> GoghotGIScene::_get_mesh(const Ref<Resource> &p
 		}
 		// Godot front faces are clockwise; the tracer culls nothing and decides facing by normal,
 		// so winding does not matter here.
+		// Ray tracing fallback (like Nanite's fallback mesh): rays only need the rough shape, so the
+		// coarsest LOD Godot generated on import whose error stays within FALLBACK_ERROR of the mesh size
+		// is traced instead of the full mesh. Same vertices (LOD index buffers index the full vertex
+		// array), so UVs, normals and skinned vertex buffers still match.
+		if (!idx.is_empty() && fallback_error > 0.0f) {
+			const Dictionary sd = RenderingServer::get_singleton()->mesh_get_surface(mesh->get_rid(), s);
+			const Array lods = sd.get("lods", Array());
+			const float extent = MAX(mesh->get_aabb().get_longest_axis_size(), 1e-4f);
+			int best = -1;
+			for (int l = 0; l < lods.size(); l++) {
+				const Dictionary ld = lods[l];
+				if (float(ld.get("edge_length", 1e30f)) <= fallback_error * extent) {
+					best = l; // lods are sorted by error (and fewer triangles)
+				}
+			}
+			if (best >= 0) {
+				const PackedByteArray ib = Dictionary(lods[best])["index_data"];
+				const bool i16 = pos.size() <= 65536;
+				const int64_t count = ib.size() / (i16 ? 2 : 4);
+				if (count >= 3) {
+					PackedInt32Array lidx;
+					lidx.resize(count);
+					for (int64_t i = 0; i < count; i++) {
+						lidx.set(i, i16 ? int32_t(reinterpret_cast<const uint16_t *>(ib.ptr())[i]) : int32_t(reinterpret_cast<const uint32_t *>(ib.ptr())[i]));
+					}
+					idx = lidx;
+				}
+			}
+		}
 		if (idx.is_empty()) {
 			for (int i = 0; i + 2 < pos.size(); i += 3) {
 				m->indices.insert(m->indices.end(), { uint32_t(i), uint32_t(i + 1), uint32_t(i + 2) });

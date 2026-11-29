@@ -878,6 +878,8 @@ Dictionary GoghotScreenProbeGI::get_stats() const {
 	d["instances"] = s.instances;
 	d["surfaces"] = s.surfaces;
 	d["triangles"] = int64_t(s.triangles);
+	d["unique_triangles"] = int64_t(s.unique_triangles);
+	d["unique_vertices"] = int64_t(s.unique_vertices);
 	d["deformed"] = s.deformed;
 	d["deformed_triangles"] = int64_t(s.deformed_triangles);
 	d["deformed_triangles_built"] = int64_t(s.deformed_triangles_built);
