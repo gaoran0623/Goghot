@@ -1184,7 +1184,7 @@ public:
 		return directional_shadow.depth;
 	}
 
-	_FORCE_INLINE_ int directional_shadow_get_size() {
+	virtual int directional_shadow_get_size() override {
 		return directional_shadow.size;
 	}
 

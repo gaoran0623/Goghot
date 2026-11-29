@@ -3190,6 +3190,9 @@
 		<member name="rendering/lights_and_shadows/directional_shadow/16_bits" type="bool" setter="" getter="" default="true">
 			Use 16 bits for the directional shadow depth map. Enabling this results in shadows having less precision and may result in shadow acne, but can lead to performance improvements on some devices.
 		</member>
+		<member name="rendering/lights_and_shadows/directional_shadow/cache_far_cascades" type="bool" setter="" getter="" default="true">
+			If [code]true[/code], the far cascades of directional shadows are not rendered every frame: cascade 1 is updated every 2nd frame and cascades 2 and 3 every 4th, unless the camera or light moved enough to need an update. The shadows of moving objects in far cascades lag by up to 3 frames. Not used by the Compatibility renderer.
+		</member>
 		<member name="rendering/lights_and_shadows/directional_shadow/size" type="int" setter="" getter="" default="4096">
 			The directional shadow's size in pixels. Higher values will result in sharper shadows, at the cost of performance. The value is rounded up to the nearest power of 2.
 		</member>

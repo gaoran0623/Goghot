@@ -1144,6 +1144,26 @@ public:
 		Frustum frustum;
 	} cull;
 
+	// Directional shadow caching: the far cascades of a directional light are not re-rendered every
+	// frame. Cascade 0 renders every frame, cascade 1 every 2nd frame, cascades 2 and 3 every 4th
+	// (alternating), and any cascade at once when its fit moved, the light turned, its parameters
+	// changed, or another viewport rendered the directional shadows since. A skipped cascade keeps its
+	// shadow map region and the matrices it was rendered with (renderers clear per cascade region).
+	struct DirectionalShadowCache {
+		Cull::Shadow::Cascade cascades[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES];
+		uint32_t cascade_count = 0;
+		uint32_t light_index = 0;
+		uint64_t last_frame = 0;
+		bool valid[RendererSceneRender::MAX_DIRECTIONAL_LIGHT_CASCADES] = {};
+	};
+	HashMap<RID, DirectionalShadowCache> directional_shadow_cache; // by light instance
+	uint64_t directional_shadow_cache_owner = 0;
+	uint64_t directional_shadow_cache_frame = 0;
+	int directional_shadow_cache_atlas_size = 0;
+	uint32_t directional_shadow_cache_lights = 0;
+	bool directional_shadow_cache_enabled = false;
+	static bool _directional_cascade_changed(const Cull::Shadow::Cascade &p_old, const Cull::Shadow::Cascade &p_new);
+
 	struct VisibilityCullData {
 		uint64_t viewport_mask;
 		Scenario *scenario = nullptr;

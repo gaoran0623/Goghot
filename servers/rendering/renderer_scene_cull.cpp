@@ -39,6 +39,7 @@
 #include "servers/rendering/storage/compositor_storage.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
+#include "core/os/os.h"
 
 #ifndef XR_DISABLED
 #include "servers/xr/xr_interface.h"
@@ -3414,6 +3415,30 @@ void RendererSceneCull::_scene_particles_set_view_axis(RID p_particles, const Ve
 	RSG::particles_storage->particles_set_view_axis(p_particles, p_axis, p_up_axis);
 }
 
+bool RendererSceneCull::_directional_cascade_changed(const Cull::Shadow::Cascade &p_old, const Cull::Shadow::Cascade &p_new) {
+	auto differs = [](real_t a, real_t b) {
+		return Math::abs(a - b) > MAX(Math::abs(a), Math::abs(b)) * 0.01f + 1e-5f;
+	};
+	if (differs(p_old.zfar, p_new.zfar) || differs(p_old.split, p_new.split) || differs(p_old.shadow_texel_size, p_new.shadow_texel_size) ||
+			differs(p_old.bias_scale, p_new.bias_scale) || differs(p_old.range_begin, p_new.range_begin) || differs(p_old.uv_scale.x, p_new.uv_scale.x) || differs(p_old.uv_scale.y, p_new.uv_scale.y)) {
+		return true;
+	}
+	for (int a = 0; a < 4; a++) {
+		for (int b = 0; b < 4; b++) {
+			if (differs(p_old.projection.columns[a][b], p_new.projection.columns[a][b])) {
+				return true;
+			}
+		}
+	}
+	// Light direction: more than ~0.1 degrees.
+	if (p_old.transform.basis.get_column(2).normalized().dot(p_new.transform.basis.get_column(2).normalized()) < 0.9999985f) {
+		return true;
+	}
+	// Fit moved by more than 2% of the cascade's width (its coverage no longer matches the view).
+	const real_t width = p_new.projection.columns[0][0] != 0.0f ? Math::abs(2.0f / p_new.projection.columns[0][0]) : 0.0f;
+	return (p_new.transform.origin - p_old.transform.origin).length() > width * 0.02f;
+}
+
 void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, RID p_force_camera_attributes, RID p_compositor, uint32_t p_visible_layers, RID p_scenario, RID p_viewport, RID p_shadow_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, float p_window_output_max_value, bool p_using_shadows, RenderingServerTypes::RenderInfo *r_render_info) {
 	Instance *render_reflection_probe = instance_owner.get_or_null(p_reflection_probe); //if null, not rendering to it
 
@@ -3604,12 +3629,56 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 		// Directional Shadows
 
+		// Directional shadow caching (see DirectionalShadowCache): only for the main view of a viewport;
+		// the cache is reset when another view rendered the shared directional shadow atlas.
+		const bool cache_on = directional_shadow_cache_enabled && p_reflection_probe.is_null() && cull.shadow_count > 0;
+		bool cache_reset = true;
+		if (cull.shadow_count > 0) {
+			const uint64_t owner = p_reflection_probe.is_valid() ? (p_reflection_probe.get_id() * 8 + uint64_t(p_reflection_probe_pass) + 1) : p_viewport.get_id();
+			const int atlas_size = RSG::light_storage->directional_shadow_get_size();
+			cache_reset = !cache_on || owner != directional_shadow_cache_owner || atlas_size != directional_shadow_cache_atlas_size || cull.shadow_count != directional_shadow_cache_lights;
+			directional_shadow_cache_owner = owner;
+			directional_shadow_cache_atlas_size = atlas_size;
+			directional_shadow_cache_lights = cull.shadow_count;
+			directional_shadow_cache_frame++;
+			if (cache_reset) {
+				directional_shadow_cache.clear();
+			}
+		}
+		const uint64_t cache_frame = directional_shadow_cache_frame;
+
 		for (uint32_t i = 0; i < cull.shadow_count; i++) {
+			DirectionalShadowCache *cache = nullptr;
+			if (cache_on) {
+				cache = &directional_shadow_cache[cull.shadows[i].light_instance];
+				if (cache->light_index != i || cache->cascade_count != cull.shadows[i].cascade_count || cache->last_frame + 1 != cache_frame) {
+					*cache = DirectionalShadowCache();
+					cache->light_index = i;
+					cache->cascade_count = cull.shadows[i].cascade_count;
+				}
+				cache->last_frame = cache_frame;
+			}
 			for (uint32_t j = 0; j < cull.shadows[i].cascade_count; j++) {
 				const Cull::Shadow::Cascade &c = cull.shadows[i].cascades[j];
 				//			print_line("shadow " + itos(i) + " cascade " + itos(j) + " elements: " + itos(c.cull_result.size()));
+				if (cache) {
+					bool due = true;
+					if (j == 1) {
+						due = (cache_frame & 1) == 0;
+					} else if (j >= 2) {
+						due = (cache_frame & 3) == (j == 2 ? 1u : 3u);
+					}
+					if (cache->valid[j] && !due && !_directional_cascade_changed(cache->cascades[j], c)) {
+						continue; // keeps last render's shadow map region and matrices
+					}
+					cache->cascades[j] = c;
+					cache->valid[j] = true;
+				}
 				RSG::light_storage->light_instance_set_shadow_transform(cull.shadows[i].light_instance, c.projection, c.transform, c.zfar, c.split, j, c.shadow_texel_size, c.bias_scale, c.range_begin, c.uv_scale);
 				if (max_shadows_used == MAX_UPDATE_SHADOWS) {
+					if (cache) {
+						cache->valid[j] = false;
+					}
 					continue;
 				}
 				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
@@ -4622,6 +4691,9 @@ void RendererSceneCull::set_physics_interpolation_enabled(bool p_enabled) {
 RendererSceneCull::RendererSceneCull() {
 	render_pass = 1;
 	singleton = this;
+	// The RD renderers clear each directional cascade region when rendering it (a skipped cascade keeps its content).
+	directional_shadow_cache_enabled = bool(GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/cache_far_cascades")) &&
+			OS::get_singleton()->get_current_rendering_method() != "gl_compatibility";
 
 	instance_cull_result.set_page_pool(&instance_cull_page_pool);
 	instance_shadow_cull_result.set_page_pool(&instance_cull_page_pool);
