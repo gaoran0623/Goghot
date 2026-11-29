@@ -19,8 +19,12 @@ layout(push_constant, std430) uniform Params {
 	float snap;
 	int stride;
 	float adaptation;
-	int pad1;
-	int pad2;
+	float night_start;
+	float night_full;
+	float hl_low_pct;
+	float hl_high_pct;
+	float hl_key;
+	float night_ev;
 } params;
 layout(set = 0, binding = 1, std430) restrict buffer Hist { uint hist[BINS]; };
 layout(set = 0, binding = 2, std430) restrict buffer State { float ev; float initialized; };

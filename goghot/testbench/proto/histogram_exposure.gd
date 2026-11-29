@@ -23,6 +23,15 @@ const MAX_LOG2 := 8.0
 ## Exposure compensation in EV (+ = brighter).
 @export var compensation_ev := 0.0
 @export_range(0.0, 1.0, 0.01) var adaptation := 1.0
+## Low light (chiaroscuro): between night_start and night_full (EV the scene needs, 0 = camera exposure)
+## metering moves from the average to the lit parts (hl percentile band -> hl_key) and the image
+## darkens by up to night_ev.
+@export var night_start := -8.0
+@export var night_full := -13.0
+@export_range(0.0, 1.0) var hl_low_percentile := 0.93
+@export_range(0.0, 1.0) var hl_high_percentile := 0.995
+@export var hl_key := 0.35
+@export var night_ev := 2.0
 @export var min_ev := -20.0
 @export var max_ev := 12.0
 ## Adaptation speed in 1/s; brightening (scene got darker) is slower, like eyes.
@@ -67,8 +76,12 @@ layout(push_constant, std430) uniform Params {
 	float snap;
 	int stride;
 	float adaptation;
-	int pad1;
-	int pad2;
+	float night_start;
+	float night_full;
+	float hl_low_pct;
+	float hl_high_pct;
+	float hl_key;
+	float night_ev;
 } params;
 layout(set = 0, binding = 1, std430) restrict buffer Hist { uint hist[BINS]; };
 layout(set = 0, binding = 2, std430) restrict buffer State { float ev; float initialized; };
@@ -105,30 +118,43 @@ layout(local_size_x = 1) in;
 void main() {
 	float total = 0.0;
 	for (int i = 0; i < BINS; i++) { total += float(hist[i]); }
-	float lo = total * params.low_pct;
-	float hi = total * params.high_pct;
-	float acc = 0.0, sum_w = 0.0, sum_log = 0.0;
+	// Weighted mean log2 luminance between two percentiles of the (center weighted) histogram.
+	float m_lo[2] = float[2](total * params.low_pct, total * params.hl_low_pct);
+	float m_hi[2] = float[2](total * params.high_pct, total * params.hl_high_pct);
+	float sum_w[2] = float[2](0.0, 0.0);
+	float sum_log[2] = float[2](0.0, 0.0);
+	float acc = 0.0;
 	for (int i = 0; i < BINS; i++) {
 		float c = float(hist[i]);
-		// portion of this bin inside [lo, hi]
-		float a = clamp(lo - acc, 0.0, c);
-		float b = clamp(hi - acc, 0.0, c);
-		float w = b - a;
 		float center = params.min_log2 + (float(i) + 0.5) / float(BINS) * (params.max_log2 - params.min_log2);
-		sum_w += w;
-		sum_log += w * center;
+		for (int k = 0; k < 2; k++) {
+			float w = clamp(m_hi[k] - acc, 0.0, c) - clamp(m_lo[k] - acc, 0.0, c); // portion of this bin inside [lo, hi]
+			sum_w[k] += w;
+			sum_log[k] += w * center;
+		}
 		acc += c;
 		hist[i] = 0u; // clear for next frame
 	}
-	if (sum_w <= 0.0) {
+	if (sum_w[0] <= 0.0) {
+		// Nothing metered (everything darker than the histogram range): keep the current exposure
+		// instead of jumping to EV 0, which turned a dark view black.
 		if (initialized < 0.5) { ev = 0.0; initialized = 1.0; }
 		return;
 	}
-	float avg_log2 = sum_log / sum_w;
-	// EV here = -log2(scale); scale = key / avg luminance * 2^comp
+	float avg_log2 = sum_log[0] / sum_w[0];
+	float hl_log2 = sum_w[1] > 0.0 ? sum_log[1] / sum_w[1] : avg_log2 + 1.0;
+	// EV here = -log2(scale); scale = key / avg luminance * 2^comp. 0 = the camera's own exposure.
+	float need = avg_log2 - log2(params.key);
+	// Low light (chiaroscuro): the darker the scene (the more the camera would have to brighten it),
+	// the more the exposure is set by its lit parts (the hl percentile band lands at hl_key) instead of
+	// the average, so what the light falls on reads well and the rest sinks into shadow; and the whole
+	// image is darkened by up to night_ev on top. Fades in between night_start and night_full (EV).
+	float t = clamp((params.night_start - need) / max(params.night_start - params.night_full, 1e-3), 0.0, 1.0);
+	t = t * t * (3.0 - 2.0 * t);
+	float metered = mix(need, hl_log2 - log2(params.hl_key), t);
 	// adaptation < 1: only part of the way to full adaptation, measured from EV 0 (the camera's own exposure;
 	// with physical light units that is daylight), so dark interiors stay darker than bright exteriors.
-	float target_ev = clamp((avg_log2 - log2(params.key)) * params.adaptation - params.comp_ev, params.min_ev, params.max_ev);
+	float target_ev = clamp(metered * params.adaptation - params.comp_ev + t * params.night_ev, params.min_ev, params.max_ev);
 	if (initialized < 0.5 || params.snap > 0.5) {
 		ev = target_ev;
 		initialized = 1.0;
@@ -200,8 +226,7 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 	pc.append_array(PackedFloat32Array([MIN_LOG2, MAX_LOG2, low_percentile, high_percentile, key, compensation_ev,
 			min_ev, max_ev, speed_up, speed_down, dt, center_weight, center_sigma, 1.0 if snap else 0.0]).to_byte_array())
 	pc.append_array(PackedInt32Array([METER_STRIDE]).to_byte_array())
-	pc.append_array(PackedFloat32Array([adaptation]).to_byte_array())
-	pc.append_array(PackedInt32Array([0, 0]).to_byte_array())
+	pc.append_array(PackedFloat32Array([adaptation, night_start, night_full, hl_low_percentile, hl_high_percentile, hl_key, night_ev]).to_byte_array())
 	snap = false
 
 	var u_hist := _uniform(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 1, _hist_buf)

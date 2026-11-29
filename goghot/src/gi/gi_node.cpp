@@ -126,6 +126,26 @@ void PotatoEaterGI::_apply_project_settings() {
 			gi->set(name, ps->get_setting(key));
 		}
 	}
+	// Goghot histogram exposure: "goghot/exposure/enabled" turns it on for the Environment GI (registered
+	// with the GI effects, so it applies to the views that have Goghot GI enabled; turn the camera's own
+	// auto exposure off there), "goghot/exposure/<property>" overrides its properties.
+	if (exposure.is_valid()) {
+		TypedArray<Dictionary> eprops = exposure->get_property_list();
+		for (int i = 0; i < eprops.size(); i++) {
+			const String name = Dictionary(eprops[i])["name"];
+			const String key = "goghot/exposure/" + name;
+			if (!name.is_empty() && ps->has_setting(key)) {
+				exposure->set(name, ps->get_setting(key));
+			}
+		}
+	}
+	if (environment_mode) {
+		auto_exposure = ps->has_setting("goghot/exposure/enabled") && bool(ps->get_setting("goghot/exposure/enabled"));
+	}
+}
+
+Ref<GoghotHistogramExposure> PotatoEaterGI::get_exposure() const {
+	return exposure;
 }
 
 void PotatoEaterGI::_on_settings_changed() {
@@ -371,16 +391,21 @@ Ref<Environment> PotatoEaterGI::_view_environment() const {
 }
 
 void PotatoEaterGI::_register_effects(bool p_register) {
-	if (p_register == effects_registered || gi.is_null()) {
+	const bool with_exposure = p_register && auto_exposure && exposure.is_valid();
+	if ((p_register == effects_registered && with_exposure == exposure_registered) || gi.is_null()) {
 		return;
 	}
 	TypedArray<RID> rids;
 	if (p_register) {
 		rids.push_back(gi->get_rid());
 		rids.push_back(capture->get_rid());
+		if (with_exposure) {
+			rids.push_back(exposure->get_rid());
+		}
 	}
 	RenderingServer::get_singleton()->goghot_gi_set_effects(rids);
 	effects_registered = p_register;
+	exposure_registered = with_exposure;
 }
 
 void PotatoEaterGI::set_environment_mode(bool p_enable) {
@@ -549,6 +574,7 @@ void PotatoEaterGI::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_sky_from_environment", "enable"), &PotatoEaterGI::set_sky_from_environment);
 	ClassDB::bind_method(D_METHOD("get_sky_from_environment"), &PotatoEaterGI::get_sky_from_environment);
 	ClassDB::bind_method(D_METHOD("get_effect"), &PotatoEaterGI::get_effect);
+	ClassDB::bind_method(D_METHOD("get_exposure"), &PotatoEaterGI::get_exposure);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enabled"), "set_enabled", "is_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "quality", PROPERTY_HINT_ENUM, "Low,Medium,High,Ultra"), "set_quality", "get_quality");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "tracer", PROPERTY_HINT_ENUM, "Auto,A Hardware RT,B Voxels,C Screen Only"), "set_tracer", "get_tracer");

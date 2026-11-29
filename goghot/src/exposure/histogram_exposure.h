@@ -30,6 +30,15 @@ private:
 	float compensation_ev = 0.0f;
 	// 1 = full adaptation; 0.75 = a scene 8 stops darker than daylight ends up 2 stops darker on screen.
 	float adaptation = 1.0f;
+	// Low light (chiaroscuro, exposure_reduce.glsl): between night_start and night_full (the EV the scene
+	// needs, 0 = the camera's own exposure) metering moves from the average to the lit parts (the hl
+	// percentile band lands at hl_key) and the image darkens by up to night_ev.
+	float night_start = -8.0f;
+	float night_full = -13.0f;
+	float hl_low_percentile = 0.93f;
+	float hl_high_percentile = 0.995f;
+	float hl_key = 0.35f;
+	float night_ev = 2.0f;
 	float min_ev = -20.0f; // physical light units: torch-lit interiors need ~14 stops below daylight
 	float max_ev = 12.0f;
 	float speed_up = 1.5f;
@@ -74,6 +83,12 @@ public:
 	GOGHOT_PROP(float, key)
 	GOGHOT_PROP(float, compensation_ev)
 	GOGHOT_PROP(float, adaptation)
+	GOGHOT_PROP(float, night_start)
+	GOGHOT_PROP(float, night_full)
+	GOGHOT_PROP(float, hl_low_percentile)
+	GOGHOT_PROP(float, hl_high_percentile)
+	GOGHOT_PROP(float, hl_key)
+	GOGHOT_PROP(float, night_ev)
 	GOGHOT_PROP(float, min_ev)
 	GOGHOT_PROP(float, max_ev)
 	GOGHOT_PROP(float, speed_up)
