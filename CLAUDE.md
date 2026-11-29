@@ -27,6 +27,7 @@
   10. 自定义 `light()` 的材质也加上 SSS 透射光（`scene_forward_lights_inc.glsl`；上游只在内置光照分支加，自定义 light() 写了 SSS_TRANSMITTANCE_DEPTH 却拿不到透射光；不属于 GI，2026-11-25 用户同意）
   11. Skin 绑定与 Skeleton3D 骨骼对不上（"Skin bind #N contains named bind ..." 等三条）从 ERR_PRINT 降为 print_verbose，不再刷屏（`scene/3d/skeleton_3d.cpp`；不属于 GI，2026-11-26 用户要求）
   12. 方向光阴影缓存：远级联不每帧重画（级联 1 隔帧、2/3 每 4 帧轮流；相机/光源移动或换视口时立即重画），各级联只清自己的区域；项目设置 `rendering/lights_and_shadows/directional_shadow/cache_far_cascades`（默认开）（`renderer_scene_cull.cpp`、两个 RD 渲染器；不属于 GI，2026-11-29 用户要求）
+  13. 退出时崩溃：脚本语言结束前先让 RenderingDevice 跑完并释放挂起的异步下载回调（常是 GDScript lambda，原来在显示服务器释放时才销毁，GDScript 已结束 → 崩溃；`main/main.cpp`、`rendering_device`；不属于 GI，2026-11-29 用户要求）
 - **主体全部放在 GDExtension**（仓库根目录 `goghot/`）：探针、追踪、缓存、降噪、曝光。
 - 编辑器工具是 GDScript 插件 `goghot/plugin/`（装到项目的 `addons/goghot/`，和 GDExtension 同目录）：检查器里"Bake Impostor"按钮一键烘焙八面体 impostor（远景植被 LOD，不属于 GI；2026-11-28 用户要求）
 - commit 前缀：引擎补丁用 `[engine]`，扩展用 `[goghot]`，二者不混在同一个 commit。
