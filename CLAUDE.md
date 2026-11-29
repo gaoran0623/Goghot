@@ -28,6 +28,7 @@
   11. Skin 绑定与 Skeleton3D 骨骼对不上（"Skin bind #N contains named bind ..." 等三条）从 ERR_PRINT 降为 print_verbose，不再刷屏（`scene/3d/skeleton_3d.cpp`；不属于 GI，2026-11-26 用户要求）
   12. 方向光阴影缓存：远级联不每帧重画（级联 1 隔帧、2/3 每 4 帧轮流；相机/光源移动或换视口时立即重画），各级联只清自己的区域；项目设置 `rendering/lights_and_shadows/directional_shadow/cache_far_cascades`（默认开）（`renderer_scene_cull.cpp`、两个 RD 渲染器；不属于 GI，2026-11-29 用户要求）
   13. 退出时崩溃：脚本语言结束前先让 RenderingDevice 跑完并释放挂起的异步下载回调（常是 GDScript lambda，原来在显示服务器释放时才销毁，GDScript 已结束 → 崩溃；`main/main.cpp`、`rendering_device`；不属于 GI，2026-11-29 用户要求）
+  14. Goghot 曝光取代相机自带自动曝光：扩展登记的 GI 效果含曝光时（`RenderingServer.goghot_gi_set_replaces_auto_exposure`），开了 Goghot GI 的视图跳过 CameraAttributes 的自动曝光，其余视图不变（`renderer_scene_render_rd`、两个 RD 渲染器；2026-11-29 用户同意）
 - **主体全部放在 GDExtension**（仓库根目录 `goghot/`）：探针、追踪、缓存、降噪、曝光。
 - 编辑器工具是 GDScript 插件 `goghot/plugin/`（装到项目的 `addons/goghot/`，和 GDExtension 同目录）：检查器里"Bake Impostor"按钮一键烘焙八面体 impostor（远景植被 LOD，不属于 GI；2026-11-28 用户要求）
 - commit 前缀：引擎补丁用 `[engine]`，扩展用 `[goghot]`，二者不混在同一个 commit。
@@ -53,7 +54,7 @@
 - 命中材质：自动从材质贴图生成低分辨率 albedo/emissive 表，按实例索引；读不出 albedo 的 ShaderMaterial 用"材质采集"：引擎自己的无光照渲染把材质拍一次取平均色（2026-11-28）；读屏幕纹理的 shader（水、折射玻璃）对 GI 光线大部分透明
 - 地形：Terrain3D（插件，自己走 RenderingServer 画）由 GI 直接读高度数据，每个区域生成一块 1 m 网格 + 烘焙底色贴图；光线不命中其背面（远处 LOD 画的地面比数据低，探针会在 GI 地形下面）（2026-11-28）
 - 反射：粗糙复用探针；光滑 SSR → 追踪回退
-- 曝光：物理灯光单位默认开启；直方图自动曝光（剔除高低百分位 + 中心加权）+ 可选曝光区域；低照度明暗对照（伦勃朗式）：场景越暗（需提亮 8→13 EV 之间渐进）越按亮部（93–99.5% 分位）测光并再压暗最多 2 EV，白天不受影响；Environment GI 下由项目设置 `goghot/exposure/enabled` 开启（需关掉相机自带自动曝光），`goghot/exposure/<属性>` 覆盖参数（2026-11-29）
+- 曝光：物理灯光单位默认开启；直方图自动曝光（剔除高低百分位 + 中心加权）+ 可选曝光区域；低照度明暗对照（伦勃朗式）：场景越暗（需提亮 8→13 EV 之间渐进）越按亮部（93–99.5% 分位）测光并再压暗最多 2 EV，白天不受影响；Environment GI 下由项目设置 `goghot/exposure/enabled` 开启（相机自带自动曝光自动让位，引擎补丁 14），`goghot/exposure/<属性>` 覆盖参数（2026-11-29）
 
 ## 阶段（历史规划，作参考；2026-11-28 起不再限制顺序，按性价比选做）
 0. 构建 + 跑通光追 demo + **测试台**（先于一切功能）

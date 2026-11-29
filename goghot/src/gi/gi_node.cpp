@@ -403,7 +403,15 @@ void PotatoEaterGI::_register_effects(bool p_register) {
 			rids.push_back(exposure->get_rid());
 		}
 	}
-	RenderingServer::get_singleton()->goghot_gi_set_effects(rids);
+	RenderingServer *rs = RenderingServer::get_singleton();
+	rs->goghot_gi_set_effects(rids);
+	// The views that get our exposure skip the camera attributes' own auto exposure (engine patch; called
+	// dynamically so the extension also loads on an engine without it).
+	if (rs->has_method("goghot_gi_set_replaces_auto_exposure")) {
+		rs->call("goghot_gi_set_replaces_auto_exposure", with_exposure);
+	} else if (with_exposure) {
+		UtilityFunctions::push_warning("Goghot exposure: this engine cannot turn off the camera's own auto exposure; disable it in the CameraAttributes.");
+	}
 	effects_registered = p_register;
 	exposure_registered = with_exposure;
 }
