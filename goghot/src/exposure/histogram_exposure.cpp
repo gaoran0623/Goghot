@@ -81,21 +81,21 @@ void GoghotHistogramExposure::_free_resources() {
 }
 
 PackedByteArray GoghotHistogramExposure::_push_constants(const Vector2i &p_size, float p_dt) const {
-	// Layout must match Params in exposure_common.glsl (96 bytes).
+	// Layout must match Params in exposure_common.glsl (112 bytes).
 	struct {
 		int32_t size[2];
 		float min_log2, max_log2, low_pct, high_pct, key, comp_ev, min_ev, max_ev;
 		float speed_up, speed_down, dt, center_weight, center_sigma, snap;
 		int32_t stride;
 		float adaptation;
-		float night_start, night_full, hl_low_pct, hl_high_pct, hl_key, night_ev;
+		float exposure_norm, eye_adaptation, chiaro_start, chiaro_full, hl_low_pct, hl_high_pct, hl_key, pad0, pad1, pad2;
 	} pc = {
 		{ p_size.x, p_size.y },
 		MIN_LOG2, MAX_LOG2, low_percentile, high_percentile, key, compensation_ev, min_ev, max_ev,
 		speed_up, speed_down, p_dt, center_weight, center_sigma, snap ? 1.0f : 0.0f,
-		METER_STRIDE, adaptation, night_start, night_full, hl_low_percentile, hl_high_percentile, hl_key, night_ev
+		METER_STRIDE, adaptation, exposure_normalization, eye_adaptation, chiaro_start, chiaro_full, hl_low_percentile, hl_high_percentile, hl_key, 0.0f, 0.0f, 0.0f
 	};
-	static_assert(sizeof(pc) == 96, "push constant layout");
+	static_assert(sizeof(pc) == 112, "push constant layout");
 	PackedByteArray bytes;
 	bytes.resize(sizeof(pc));
 	memcpy(bytes.ptrw(), &pc, sizeof(pc));
@@ -175,13 +175,16 @@ void GoghotHistogramExposure::_render_callback(int32_t p_effect_callback_type, R
 	rd->capture_timestamp("goghot_exposure_end");
 
 	if (apply_pass && (++frame_counter & 7u) == 0u && !readback_pending.exchange(true)) {
-		rd->buffer_get_data_async(state_buffer, callable_mp(this, &GoghotHistogramExposure::_on_state_read), 0, 8);
+		rd->buffer_get_data_async(state_buffer, callable_mp(this, &GoghotHistogramExposure::_on_state_read), 0, 12);
 	}
 }
 
 void GoghotHistogramExposure::_on_state_read(const PackedByteArray &p_data) {
 	if (p_data.size() >= 4) {
 		current_ev.store(p_data.decode_float(0));
+		if (p_data.size() >= 12) {
+			current_nits.store(exposure_normalization > 0.0f ? p_data.decode_float(8) : 0.0f);
+		}
 	}
 	readback_pending.store(false);
 }
@@ -215,12 +218,13 @@ void GoghotHistogramExposure::_bind_methods() {
 	GOGHOT_BIND(Variant::FLOAT, key, PROPERTY_HINT_RANGE, "0.01,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, compensation_ev, PROPERTY_HINT_RANGE, "-8,8,0.1,suffix:EV")
 	GOGHOT_BIND(Variant::FLOAT, adaptation, PROPERTY_HINT_RANGE, "0,1,0.01")
-	GOGHOT_BIND(Variant::FLOAT, night_start, PROPERTY_HINT_RANGE, "-20,4,0.1,suffix:EV")
-	GOGHOT_BIND(Variant::FLOAT, night_full, PROPERTY_HINT_RANGE, "-24,4,0.1,suffix:EV")
+	GOGHOT_BIND(Variant::FLOAT, exposure_normalization, PROPERTY_HINT_NONE, "")
+	GOGHOT_BIND(Variant::FLOAT, eye_adaptation, PROPERTY_HINT_RANGE, "0,1,0.01")
+	GOGHOT_BIND(Variant::FLOAT, chiaro_start, PROPERTY_HINT_RANGE, "0.001,10,0.001,exp,suffix:cd/m²")
+	GOGHOT_BIND(Variant::FLOAT, chiaro_full, PROPERTY_HINT_RANGE, "0.0001,10,0.0001,exp,suffix:cd/m²")
 	GOGHOT_BIND(Variant::FLOAT, hl_low_percentile, PROPERTY_HINT_RANGE, "0,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, hl_high_percentile, PROPERTY_HINT_RANGE, "0,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, hl_key, PROPERTY_HINT_RANGE, "0.01,2,0.01")
-	GOGHOT_BIND(Variant::FLOAT, night_ev, PROPERTY_HINT_RANGE, "0,4,0.1,suffix:EV")
 	GOGHOT_BIND(Variant::FLOAT, min_ev, PROPERTY_HINT_RANGE, "-24,16,0.1,suffix:EV")
 	GOGHOT_BIND(Variant::FLOAT, max_ev, PROPERTY_HINT_RANGE, "-16,16,0.1,suffix:EV")
 	GOGHOT_BIND(Variant::FLOAT, speed_up, PROPERTY_HINT_RANGE, "0,20,0.1,suffix:1/s")
@@ -231,6 +235,7 @@ void GoghotHistogramExposure::_bind_methods() {
 	GOGHOT_BIND(Variant::BOOL, snap, PROPERTY_HINT_NONE, "")
 #undef GOGHOT_BIND
 	ClassDB::bind_method(D_METHOD("get_current_ev"), &GoghotHistogramExposure::get_current_ev);
+	ClassDB::bind_method(D_METHOD("get_current_luminance"), &GoghotHistogramExposure::get_current_luminance);
 }
 
 } // namespace goghot

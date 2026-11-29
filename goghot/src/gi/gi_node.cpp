@@ -144,6 +144,16 @@ void PotatoEaterGI::_apply_project_settings() {
 	}
 }
 
+// The exposure's absolute luminance curves need the camera's exposure normalization (color = cd/m2 * it);
+// only meaningful with physical light units (0 = unknown, the curves are off).
+void PotatoEaterGI::_feed_exposure() {
+	if (exposure.is_null()) {
+		return;
+	}
+	_update_units();
+	exposure->set_exposure_normalization(physical_units ? exposure_scale : 0.0f);
+}
+
 Ref<GoghotHistogramExposure> PotatoEaterGI::get_exposure() const {
 	return exposure;
 }
@@ -444,6 +454,7 @@ void PotatoEaterGI::_process_gi(double p_delta) {
 			gi->set_sky_energy(1.0f);
 			gi->set_sky_sh(sh);
 		}
+		_feed_exposure();
 		const uint64_t c0 = Time::get_singleton()->get_ticks_usec();
 		GoghotGIScene::_process(p_delta);
 		if (print_stats) {
@@ -477,6 +488,7 @@ void PotatoEaterGI::_process_gi(double p_delta) {
 		_attach();
 	}
 	_apply_quality();
+	_feed_exposure();
 	if (sky_from_environment && gi.is_valid()) {
 		Ref<Environment> env;
 		if (WorldEnvironment *we = Object::cast_to<WorldEnvironment>(holder)) {

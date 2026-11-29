@@ -30,16 +30,31 @@ void main() {
 	float hl_log2 = sum_w[1] > 0.0 ? sum_log[1] / sum_w[1] : avg_log2 + 1.0;
 	// EV here = -log2(scale); scale = key / avg luminance * 2^comp. 0 = the camera's own exposure.
 	float need = avg_log2 - log2(params.key);
-	// Low light (chiaroscuro): the darker the scene (the more the camera would have to brighten it),
-	// the more the exposure is set by its lit parts (the hl percentile band lands at hl_key) instead of
-	// the average, so what the light falls on reads well and the rest sinks into shadow; and the whole
-	// image is darkened by up to night_ev on top. Fades in between night_start and night_full (EV).
-	float t = clamp((params.night_start - need) / max(params.night_start - params.night_full, 1e-3), 0.0, 1.0);
-	t = t * t * (3.0 - 2.0 * t);
-	float metered = mix(need, hl_log2 - log2(params.hl_key), t);
+	float dark = 0.0; // extra EV of darkening
+	float t = 0.0; // chiaroscuro weight
+	if (params.exposure_norm > 0.0) {
+		// Absolute luminance of the metered scene (cd/m2): exposure follows the human eye, not a camera.
+		float nits = exp2(avg_log2) / params.exposure_norm;
+		metered_nits = nits;
+		// Eye adaptation (Krawczyk et al. 2005, "Perceptual effects in real-time tone mapping"): the key
+		// the eye adapts a scene of log-average luminance L to is 1.03 - 2 / (2 + log10(L + 1)). Taken
+		// relative to 100 cd/m2 (and never brighter): bright interiors and daylight read as they are,
+		// dim rooms darker (~1 EV at 3 cd/m2, ~1.7 EV at 1 cd/m2), night up to ~4 EV.
+		float k = 1.03 - 2.0 / (2.0 + log(nits + 1.0) / log(10.0));
+		float k_ref = 1.03 - 2.0 / (2.0 + log(101.0) / log(10.0));
+		dark = params.eye_adaptation * max(0.0, log2(k_ref / max(k, 1e-3)));
+		// Chiaroscuro (candle light and darker, between chiaro_start and chiaro_full cd/m2): exposure moves
+		// from the average to the lit parts (the hl percentile band lands at hl_key), so what the light
+		// falls on reads well and the rest sinks into shadow; this replaces the eye darkening there.
+		float a = log2(max(params.chiaro_start, 1e-6));
+		float b = log2(max(params.chiaro_full, 1e-7));
+		t = clamp((a - log2(max(nits, 1e-9))) / max(a - b, 1e-3), 0.0, 1.0);
+		t = t * t * (3.0 - 2.0 * t);
+	}
+	float metered = mix(need + dark, hl_log2 - log2(params.hl_key), t);
 	// adaptation < 1: only part of the way to full adaptation, measured from EV 0 (the camera's own exposure;
 	// with physical light units that is daylight), so dark interiors stay darker than bright exteriors.
-	float target_ev = clamp(metered * params.adaptation - params.comp_ev + t * params.night_ev, params.min_ev, params.max_ev);
+	float target_ev = clamp(metered * params.adaptation - params.comp_ev, params.min_ev, params.max_ev);
 	if (initialized < 0.5 || params.snap > 0.5) {
 		ev = target_ev;
 		initialized = 1.0;
