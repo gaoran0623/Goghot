@@ -446,7 +446,7 @@ void GIWorldTracer::_rebuild_geometry(const GISceneSnapshot &p_snap) {
 			for (const GIMeshCPU::Surface &s : m.surfaces) {
 				Ref<RDAccelerationStructureGeometry> g;
 				g.instantiate();
-				g->set_flags(RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT);
+				g->set_flags(RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT | RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT); // glass tints once
 				g->set_vertex_buffer(cm.vertex_buffer);
 				g->set_vertex_offset(s.vertex_base * 12);
 				g->set_vertex_count(s.vertex_count);
@@ -568,7 +568,7 @@ void GIWorldTracer::_update_deformed(const GISceneSnapshot &p_snap, bool p_rt) {
 				for (size_t s = 0; s < m.surfaces.size(); s++) {
 					Ref<RDAccelerationStructureGeometry> g;
 					g.instantiate();
-					g->set_flags(RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT);
+					g->set_flags(RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT | RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT); // glass tints once
 					g->set_vertex_buffer(src[s]);
 					g->set_vertex_offset(0);
 					g->set_vertex_count(m.surfaces[s].vertex_count);

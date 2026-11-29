@@ -68,4 +68,10 @@ struct HitPayload {
 	float backface;
 	vec3 emission;
 	float two_sided; // 1: double sided material (foliage cards): light through it (gi_rt_raygen.glsl)
+	// Glass (alpha blended) passed on the way, any hit: transmittance rgb, w = distance. GI rays keep the
+	// two nearest (the raygen applies those in front of the closest hit: any hits come in no order);
+	// shadow rays (same payload type, t: 1 = light reached) multiply everything into glass0.
+	vec4 glass0;
+	vec4 glass1;
 };
+// Must match gi_rt_shadow_miss.glsl (the shadow payload is a HitPayload too: the any hit shader is shared).

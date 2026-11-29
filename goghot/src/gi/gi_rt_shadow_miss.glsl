@@ -1,5 +1,15 @@
-// Shadow ray miss: the light is visible.
-layout(location = 1) rayPayloadInEXT float shadow_visible;
+// Shadow ray miss: the light is visible (times the glass passed on the way, any hit).
+struct HitPayload { // gi_rt_common.glsl
+	vec3 normal;
+	float t;
+	vec3 albedo;
+	float backface;
+	vec3 emission;
+	float two_sided;
+	vec4 glass0;
+	vec4 glass1;
+};
+layout(location = 1) rayPayloadInEXT HitPayload shadow;
 void main() {
-	shadow_visible = 1.0;
+	shadow.t = 1.0;
 }
