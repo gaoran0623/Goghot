@@ -1947,6 +1947,10 @@ public:
 
 	void submit();
 	void sync();
+	// Waits for all submitted GPU work and runs the callbacks of pending asynchronous buffer/texture
+	// downloads (and releases them). Main::cleanup calls it before the scripting languages are finished:
+	// those callbacks are often script lambdas, which must not be called or destroyed after that.
+	void flush_async_requests();
 
 	enum MemoryType {
 		MEMORY_TEXTURES,

@@ -8163,6 +8163,11 @@ void RenderingDevice::sync() {
 	local_device_processing = false;
 }
 
+void RenderingDevice::flush_async_requests() {
+	ERR_RENDER_THREAD_GUARD();
+	_flush_and_stall_for_all_frames();
+}
+
 void RenderingDevice::_free_pending_resources(int p_frame) {
 	// Free in dependency usage order, so nothing weird happens.
 	// Pipelines.
