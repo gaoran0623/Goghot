@@ -140,6 +140,24 @@ Build the engine **with MinGW (GCC) and `production=yes`** (for example WinLibs,
 
 The extension's `goghot/api/extension_api.json` is dumped from this fork's engine (`godot --headless --dump-extension-api`), so the extension has to be used with this fork's engine.
 
+### Exporting a game
+
+Export with templates built from this fork. The official templates lack the Goghot engine patches, so GI and exposure would not work.
+
+```
+scons platform=windows target=template_release use_mingw=yes production=yes d3d12=no accesskit=no
+scons platform=windows target=template_debug use_mingw=yes production=yes d3d12=no accesskit=no
+cd goghot && scons target=template_release
+```
+
+1. Copy the templates from `bin/` to `%APPDATA%\Godot\export_templates\<version>\` (the version is the first part of the editor's `--version`, for example `4.8.rc`) and rename them:
+   - `godot.windows.template_release.x86_64.exe` → `windows_release_x86_64.exe`
+   - `godot.windows.template_release.x86_64.console.exe` → `windows_release_x86_64_console.exe`
+   - the same for the two debug files (`windows_debug_x86_64.exe`, `windows_debug_x86_64_console.exe`)
+2. Put `goghot/testbench/addons/goghot/bin/goghot.windows.template_release.x86_64.dll` in the project's `addons/goghot/bin/`. Godot copies it next to the game executable when exporting.
+
+The templates and the editor must be built from the same source (same version), or the editor will not find them.
+
 ## Donations
 
 I have a full-time job and work on this project in my spare time. It doesn't need money, and the time I can spend maintaining it is limited, so there are no promises about how fast issues get answered or what is supported.

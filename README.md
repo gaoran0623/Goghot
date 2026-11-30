@@ -140,6 +140,24 @@ cd goghot && scons target=template_debug
 
 擴充用的 `goghot/api/extension_api.json` 是從本分支的引擎匯出的（`godot --headless --dump-extension-api`），所以擴充要搭配本分支的引擎使用。
 
+### 匯出遊戲
+
+遊戲要用本分支編的匯出模板匯出；官方模板沒有 Goghot 的引擎補丁，GI 和曝光會失效。
+
+```
+scons platform=windows target=template_release use_mingw=yes production=yes d3d12=no accesskit=no
+scons platform=windows target=template_debug use_mingw=yes production=yes d3d12=no accesskit=no
+cd goghot && scons target=template_release
+```
+
+1. 把 `bin/` 裡的模板複製到 `%APPDATA%\Godot\export_templates\<版本>\`（版本就是編輯器 `--version` 的前段，例如 `4.8.rc`），並改名：
+   - `godot.windows.template_release.x86_64.exe` → `windows_release_x86_64.exe`
+   - `godot.windows.template_release.x86_64.console.exe` → `windows_release_x86_64_console.exe`
+   - debug 的兩個檔案同理（`windows_debug_x86_64.exe`、`windows_debug_x86_64_console.exe`）
+2. 把 `goghot/testbench/addons/goghot/bin/goghot.windows.template_release.x86_64.dll` 放到專案的 `addons/goghot/bin/`。匯出時 Godot 會自動把它複製到遊戲執行檔旁邊。
+
+模板和編輯器必須來自同一次原始碼（同一個版本號），否則編輯器找不到模板。
+
 ## 捐贈
 
 我有正職工作，這個專案是業餘時間做的，不缺經費；能投入的維護時間也有限，所以不承諾回應 issue 的速度和支援範圍。
