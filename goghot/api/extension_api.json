@@ -159464,13 +159464,6 @@
 			"api_type": "core"
 		},
 		{
-			"name": "LightmapperRD",
-			"is_refcounted": true,
-			"is_instantiable": true,
-			"inherits": "Lightmapper",
-			"api_type": "core"
-		},
-		{
 			"name": "LimitAngularVelocityModifier3D",
 			"is_refcounted": false,
 			"is_instantiable": true,
@@ -263633,6 +263626,20 @@
 						{
 							"name": "effects",
 							"type": "typedarray::RID"
+						}
+					]
+				},
+				{
+					"name": "goghot_gi_set_replaces_auto_exposure",
+					"is_const": false,
+					"is_vararg": false,
+					"is_static": false,
+					"is_virtual": false,
+					"hash": 2586408642,
+					"arguments": [
+						{
+							"name": "enable",
+							"type": "bool"
 						}
 					]
 				},
