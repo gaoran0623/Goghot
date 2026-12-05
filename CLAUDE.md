@@ -31,7 +31,7 @@
   14. Goghot 曝光取代相机自带自动曝光：扩展登记的 GI 效果含曝光时（`RenderingServer.goghot_gi_set_replaces_auto_exposure`），开了 Goghot GI 的视图跳过 CameraAttributes 的自动曝光，其余视图不变（`renderer_scene_render_rd`、两个 RD 渲染器；2026-11-29 用户同意）
   15. 编辑器启动后立即退出（`--headless --import`、无缓存的项目）时崩溃：延迟执行的扩展类文档生成在文档数据释放后才运行，改为数据已释放就跳过（`editor/doc/editor_help.cpp`；上游 bug，不属于 GI，2026-11-30）
   16. 新模块 `modules/cluster_lod`：`MeshClusterLOD` 资源，网格表面的 cluster LOD 层级（虚拟几何步骤 1；2026-12-05）；`apply(mesh)` 交给渲染器，场景导入选项 `cluster_lod/enabled`、`cluster_lod/min_triangles`（默认关）
-  17. Forward+ 画 cluster LOD 切面：`RenderingServer.mesh_surface_set_cluster_lod`；每个实例×表面用 compute 按主相机选切面、压缩索引，间接绘制，所有 pass（含阴影）共用；相机在网格空间不动就不重算；SurfaceData 带层级数据，ArrayMesh 存盘/加载保留（dummy、GLES3 也保留）。MultiMesh/粒子走原路径，Mobile/Compatibility 不画（虚拟几何步骤 2a；2026-12-05）
+  17. Forward+ 画 cluster LOD 切面：`RenderingServer.mesh_surface_set_cluster_lod`；每个实例×表面用 compute 按主相机选切面、压缩索引，间接绘制，所有 pass（含阴影）共用；相机在网格空间不动就不重算；SurfaceData 带层级数据，ArrayMesh 存盘/加载保留（dummy、GLES3 也保留）。MultiMesh/粒子走原路径，Mobile/Compatibility 不画；相机 pass 另画视锥 + 法线锥剔除后的切面（虚拟几何步骤 2a、2b；2026-12-05）
 - **主体全部放在 GDExtension**（仓库根目录 `goghot/`）：探针、追踪、缓存、降噪、曝光。
 - 编辑器工具是 GDScript 插件 `goghot/plugin/`（装到项目的 `addons/goghot/`，和 GDExtension 同目录）：检查器里"Bake Impostor"按钮一键烘焙八面体 impostor（远景植被 LOD，不属于 GI；2026-11-28 用户要求）；模型导入面板勾 goghot/impostor 即导入时自动烘焙（模型旁的 `<模型>_impostor/` 文件夹是开关，编辑器启动时补导入）；卡片为轮廓条带（2026-11-29）
 - commit 前缀：引擎补丁用 `[engine]`，扩展用 `[goghot]`，二者不混在同一个 commit。
@@ -78,7 +78,8 @@
    - 步骤 1（已完成，引擎补丁 16）：`MeshClusterLOD.build` 生成 cluster（≤128 三角形）+ 层级 DAG：按组锁外边界做简化，不同精度拼接无裂缝；误差和包围球自下而上单调传递；`get_cut` 按视点选层。已知不足：开放边多、零件分散的网格简化到约 30% 就停（边界不动）。导入时生成放到步骤 2，和渲染一起定存储格式
    - 步骤 2：GPU 按块剔除（视锥、法线锥背面、上一帧 HZB 遮挡）+ 按屏幕误差选精度，间接绘制（引擎补丁，Forward+）
      - 2a（已完成，引擎补丁 17）：GPU 选切面 + 间接绘制 + 存盘 + 导入选项。收益在单个大网格近处远处同时可见时；小物体多的场景 Godot 整体 LOD 已足够
-     - 2b：视锥 + 法线锥剔除（只用于主 pass，阴影要单独的切面缓冲）；2c：上一帧 HZB 遮挡
+     - 2b（已完成，引擎补丁 17）：同一次 compute 另写一份剔除后的切面（视锥 4 个侧面 + 法线锥背面），相机 pass（深度预 pass、不透明、运动矢量、透明）画它，阴影等画完整切面；蒙皮、多视图、改顶点的材质不剔除，非背面剔除的材质不做法线锥。代价：每实例×表面两份最细级大小的索引缓冲
+     - 2c：上一帧 HZB 遮挡；阴影按光源视锥剔除（阴影现在画完整切面，是剩下的大头）
    - 步骤 3：可见性缓冲 + 材质分块着色（引擎补丁，改动最大）
    - 步骤 4：GI 光追直接用 DAG 的粗级做 BLAS；阴影用更粗的级
    - 暂不做：软件光栅（小三角形）、流式加载（桌面游戏优先级低）
