@@ -613,6 +613,7 @@ private:
 		uint32_t surface_index = 0;
 		bool uses_lightmap_specular = false;
 		bool uses_cluster_lod = false;
+		bool cluster_lod_active = false; // This frame: draw the cluster cut (else mesh LODs).
 		uint32_t color_pass_inclusion_mask = 0;
 
 		void *surface = nullptr;

@@ -553,7 +553,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			uint32_t cluster_draws_offset = 0;
 			uint32_t cluster_counts_offset = 0;
 			uint32_t cluster_max_draws = 0;
-			const bool cluster_draw = surf->uses_cluster_lod && mesh_surface == surf->surface && !emulate_point_size && !(surf->owner->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES));
+			const bool cluster_draw = surf->cluster_lod_active && mesh_surface == surf->surface && !emulate_point_size;
 			if (cluster_draw) {
 				const ClusterLODCut &cut = surf->owner->cluster_cuts[surf->surface_index];
 				index_array_rd = mesh_storage->mesh_surface_get_cluster_lod(mesh_surface)->index_array;
@@ -923,7 +923,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 
 		scene_state.curr_gpu_ptr[p_render_list][i + p_offset] = instance_data;
 
-		const bool cant_repeat = instance_data.flags & INSTANCE_DATA_FLAG_MULTIMESH || inst->mesh_instance.is_valid() || surface->uses_cluster_lod;
+		const bool cant_repeat = instance_data.flags & INSTANCE_DATA_FLAG_MULTIMESH || inst->mesh_instance.is_valid() || surface->cluster_lod_active;
 
 		if (prev_surface != nullptr && !cant_repeat && prev_surface->sort.sort_key1 == surface->sort.sort_key1 && prev_surface->sort.sort_key2 == surface->sort.sort_key2 && prev_surface->uses_lightmap_specular == surface->uses_lightmap_specular && inst->mirror == prev_surface->owner->mirror && repeats < RenderElementInfo::MAX_REPEATS) {
 			//this element is the same as the previous one, count repeats to draw it using instancing
@@ -1156,7 +1156,19 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 			surf->uses_lightmap_specular = false;
 
 			// LOD
+			surf->cluster_lod_active = false;
 			if (surf->uses_cluster_lod && !(inst->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES))) {
+				// Clusters pay off when parts of the surface are at quite different distances; a surface that is
+				// small for its distance draws its mesh LOD (one draw, no cut to pick). Decided from the main
+				// camera, so every pass of the frame agrees.
+				surf->cluster_lod_active = true;
+				if (mesh_storage->mesh_surface_has_lod(surf->surface) && !p_render_data->scene_data->cam_orthogonal) {
+					const float radius = inst->transformed_aabb.size.length() * 0.5f;
+					const float distance = p_render_data->scene_data->main_cam_transform.origin.distance_to(inst->transformed_aabb.get_center());
+					surf->cluster_lod_active = distance <= radius * 4.0f;
+				}
+			}
+			if (surf->cluster_lod_active) {
 				surf->sort.lod_index = 0;
 				_cluster_lod_request(inst, surf->surface_index, p_render_data, p_render_list == RENDER_LIST_OPAQUE);
 			} else if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface)) {
