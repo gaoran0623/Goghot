@@ -17,6 +17,31 @@
 #define OUTPUT_IS_MULTIVIEW false
 #endif
 
+#ifdef MODE_VB_LIGHTING
+
+// The material's resources are declared as in the other variants, so its uniform set layout
+// (which includes the stages that declare each binding) matches.
+#ifdef MATERIAL_UNIFORMS_USED
+/* clang-format off */
+layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms {
+#MATERIAL_UNIFORMS
+} material;
+/* clang-format on */
+#endif
+
+float global_time;
+
+#GLOBALS
+
+// Deferred lighting of a cluster LOD surface: a full-screen triangle whose depth names the instance.
+// The EQUAL depth test against the classified material depth keeps only that instance's pixels.
+void main() {
+	vec2 pos = vec2(float((gl_VertexIndex & 1) << 2), float((gl_VertexIndex & 2) << 1)) - 1.0;
+	gl_Position = vec4(pos, float(draw_call.instance_index + 1u) / 65535.0, 1.0);
+}
+
+#else // !MODE_VB_LIGHTING
+
 /* INPUT ATTRIBS */
 
 // Always contains vertex position in XYZ, can contain tangent angle in W.
@@ -859,6 +884,8 @@ void main() {
 			screen_position);
 }
 
+#endif // !MODE_VB_LIGHTING
+
 #[fragment]
 
 #version 450
@@ -899,6 +926,19 @@ layout(early_fragment_tests) in;
 #endif
 #endif // TEXTURE_STREAMING
 
+#ifdef MODE_VB_LIGHTING
+// Deferred lighting: no vertex stage outputs, the surface comes from the G-buffer (vb_load()).
+vec3 vertex_interp;
+vec3 normal_interp;
+vec4 color_interp;
+vec2 uv_interp;
+vec2 uv2_interp;
+vec3 tangent_interp;
+vec3 binormal_interp;
+vec4 screen_position;
+vec4 prev_screen_position;
+uint instance_index_interp;
+#else
 layout(location = 0) in vec3 vertex_interp;
 
 #ifdef NORMAL_USED
@@ -912,6 +952,7 @@ layout(location = 2) in vec4 color_interp;
 #ifdef UV_USED
 layout(location = 3) in vec2 uv_interp;
 #endif
+#endif // MODE_VB_LIGHTING
 
 #include "../scene_forward_streaming_inc.glsl"
 
@@ -919,6 +960,7 @@ layout(location = 3) in vec2 uv_interp;
 float streaming_lod = 32.0; // Defaults to value past the coursest quality.
 #endif
 
+#ifndef MODE_VB_LIGHTING
 #if defined(UV2_USED) || defined(USE_LIGHTMAP)
 layout(location = 4) in vec2 uv2_interp;
 #endif
@@ -940,6 +982,7 @@ layout(location = 9) in float dp_clip;
 #endif
 
 layout(location = 10) in flat uint instance_index_interp;
+#endif // !MODE_VB_LIGHTING
 
 #ifdef USE_LIGHTMAP
 #include "../bicubic_filter_inc.glsl"
@@ -1000,6 +1043,84 @@ layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms
 
 #GLOBALS
 
+#ifdef MODE_VB_LIGHTING
+layout(set = 4, binding = 0) uniform texture2D vb_depth_buffer;
+layout(set = 4, binding = 1) uniform texture2D vb_albedo_buffer;
+layout(set = 4, binding = 2) uniform texture2D vb_material_buffer;
+layout(set = 4, binding = 3) uniform texture2D vb_emission_buffer;
+layout(set = 4, binding = 4) uniform texture2D vb_normals_buffer;
+layout(set = 4, binding = 5) uniform utexture2D vb_instance_buffer;
+
+ivec2 vb_pixel;
+#define VB_FETCH(m_tex) texelFetch(sampler2D(m_tex, SAMPLER_NEAREST_CLAMP), vb_pixel, 0)
+
+// Reads the current and previous projection by name (never multiview here).
+#undef projection_matrix
+#undef inv_projection_matrix
+
+vec3 vb_geo_normal;
+
+// Rebuilds the varyings of a deferred-lit pixel: position from depth, normals from the G-buffer,
+// motion from the instance's current and previous transform (rigid motion only).
+void vb_load(in SceneData scene_data) {
+	uint instance_index = draw_call.instance_index;
+	instance_index_interp = instance_index;
+
+	vb_pixel = ivec2(gl_FragCoord.xy);
+	if (gl_HelperInvocation) {
+		// A helper lane stands for a pixel of another surface: read a pixel of this instance in the same
+		// 2x2 block instead, so derivatives (specular antialiasing, decals) only see this surface.
+		ivec2 block = vb_pixel & ~1;
+		for (int i = 0; i < 4; i++) {
+			ivec2 pixel = block + ivec2(i & 1, i >> 1);
+			if (texelFetch(usampler2D(vb_instance_buffer, SAMPLER_NEAREST_CLAMP), pixel, 0).r == instance_index + 1u) {
+				vb_pixel = pixel;
+				break;
+			}
+		}
+	}
+
+	float depth = VB_FETCH(vb_depth_buffer).r;
+	vec4 view_pos = scene_data.inv_projection_matrix * vec4((vec2(vb_pixel) + 0.5) * scene_data.screen_pixel_size * 2.0 - 1.0, depth, 1.0);
+	vertex_interp = view_pos.xyz / view_pos.w;
+
+	vec4 normals = VB_FETCH(vb_normals_buffer);
+	normal_interp = oct_to_vec3(normals.xy * 2.0 - 1.0);
+	vb_geo_normal = oct_to_vec3(normals.zw * 2.0 - 1.0);
+	tangent_interp = vec3(0.0);
+	binormal_interp = vec3(0.0);
+	color_interp = vec4(1.0);
+	uv_interp = vec2(0.0);
+	uv2_interp = vec2(0.0);
+
+#ifdef MOTION_VECTORS
+	screen_position = scene_data.projection_matrix * vec4(vertex_interp, 1.0);
+	mat4 inv_view = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1], scene_data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	mat4 model = transpose(mat4(instances.data[instance_index].transform[0], instances.data[instance_index].transform[1], instances.data[instance_index].transform[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	mat4 prev_model = transpose(mat4(instances.data[instance_index].prev_transform[0], instances.data[instance_index].prev_transform[1], instances.data[instance_index].prev_transform[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	mat4 prev_view = transpose(mat4(scene_data_block.prev_data.view_matrix[0], scene_data_block.prev_data.view_matrix[1], scene_data_block.prev_data.view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	vec4 prev_world = prev_model * (inverse(model) * (inv_view * vec4(vertex_interp, 1.0)));
+	prev_screen_position = scene_data_block.prev_data.projection_matrix * (prev_view * prev_world);
+#endif
+}
+
+// The material's outputs, as the G-buffer pass wrote them.
+void vb_surface(inout vec3 r_albedo, inout float r_metallic, inout float r_specular, inout float r_ao, inout float r_ao_light_affect, inout float r_roughness, inout vec3 r_emission) {
+	vec4 albedo_ao = VB_FETCH(vb_albedo_buffer);
+	vec4 material = VB_FETCH(vb_material_buffer);
+	r_albedo = albedo_ao.rgb;
+	r_ao = albedo_ao.a;
+	r_metallic = material.r;
+	r_specular = material.g;
+	r_ao_light_affect = material.b;
+	r_roughness = material.a;
+	r_emission = VB_FETCH(vb_emission_buffer).rgb;
+}
+
+#define projection_matrix scene_data.projection_matrix
+#define inv_projection_matrix scene_data.inv_projection_matrix
+#endif // MODE_VB_LIGHTING
+
 #ifdef MODE_RENDER_DEPTH
 
 #ifdef MODE_RENDER_MATERIAL
@@ -1017,6 +1138,15 @@ layout(location = 0) out vec4 normal_roughness_output_buffer;
 
 #ifdef MODE_RENDER_VOXEL_GI
 layout(location = 1) out uvec2 voxel_gi_buffer;
+#endif
+
+#ifdef MODE_VB_GBUFFER
+// Surface of a deferred-lit cluster LOD surface, read back by MODE_VB_LIGHTING.
+layout(location = 1) out vec4 vb_albedo_output; // Albedo, AO.
+layout(location = 2) out vec4 vb_material_output; // Metallic, specular, AO light affect, roughness.
+layout(location = 3) out vec4 vb_emission_output;
+layout(location = 4) out vec4 vb_normals_output; // Shading normal, geometric normal (octahedral).
+layout(location = 5) out uint vb_instance_output; // Instance index + 1.
 #endif
 
 #endif //MODE_RENDER_NORMAL
@@ -1168,6 +1298,9 @@ vec3 encode24(vec3 v) {
 #endif // MODE_RENDER_NORMAL_ROUGHNESS
 
 void fragment_shader(in SceneData scene_data) {
+#ifdef MODE_VB_LIGHTING
+	vb_load(scene_data);
+#endif
 	uint instance_index = instance_index_interp;
 
 #ifdef PREMUL_ALPHA_USED
@@ -1225,7 +1358,7 @@ void fragment_shader(in SceneData scene_data) {
 
 #ifdef NORMAL_USED
 	vec3 normal_highp = normal_interp;
-#if defined(DO_SIDE_CHECK)
+#if defined(DO_SIDE_CHECK) && !defined(MODE_VB_LIGHTING)
 	if (!gl_FrontFacing) {
 		normal_highp = -normal_highp;
 	}
@@ -1313,7 +1446,11 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 
 	{
+#ifdef MODE_VB_LIGHTING
+		vb_surface(albedo_highp, metallic_highp, specular, ao, ao_light_affect, roughness_highp, emission);
+#else
 #CODE : FRAGMENT
+#endif
 	}
 
 	float roughness = roughness_highp;
@@ -1341,6 +1478,9 @@ void fragment_shader(in SceneData scene_data) {
 
 #ifdef NORMAL_USED
 	vec3 geo_normal = normalize(normal);
+#ifdef MODE_VB_LIGHTING
+	geo_normal = vb_geo_normal;
+#endif
 #endif // NORMAL_USED
 
 #ifndef USE_SHADOW_TO_OPACITY
@@ -1656,6 +1796,15 @@ void fragment_shader(in SceneData scene_data) {
 	//pack albedo until needed again, saves 2 VGPRs in the meantime
 
 #endif //not render depth
+
+#ifdef MODE_VB_GBUFFER
+	// Before the roughness limiter and the emission exposure: the lighting pass applies those.
+	vb_albedo_output = vec4(albedo, ao);
+	vb_material_output = vec4(metallic, specular, ao_light_affect, roughness);
+	vb_emission_output = vec4(emission, 0.0);
+	vb_normals_output = vec4(vec3_to_oct(normal), vec3_to_oct(geo_normal));
+	vb_instance_output = instance_index + 1u;
+#endif
 	/////////////////////// LIGHTING //////////////////////////////
 
 #ifdef NORMAL_USED

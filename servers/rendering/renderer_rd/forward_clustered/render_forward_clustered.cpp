@@ -54,6 +54,14 @@ using namespace RendererSceneRenderImplementation;
 
 #define FADE_ALPHA_PASS_THRESHOLD 0.999
 
+// Deferred lighting buffers of cluster LOD surfaces.
+#define vb_albedo_name SNAME("vb_albedo")
+#define vb_material_name SNAME("vb_material")
+#define vb_emission_name SNAME("vb_emission")
+#define vb_normals_name SNAME("vb_normals")
+#define vb_instance_name SNAME("vb_instance")
+#define vb_material_depth_name SNAME("vb_material_depth")
+
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_specular() {
 	ERR_FAIL_NULL(render_buffers);
 
@@ -486,6 +494,9 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				ERR_FAIL_COND_MSG(p_params->view_count > 1, "Multiview not supported for material pass");
 				pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_MATERIAL;
 			} break;
+			case PASS_MODE_VB_GBUFFER: {
+				pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_VB_GBUFFER;
+			} break;
 			case PASS_MODE_SDF: {
 				// Note, SDF is prepared in world space, this shouldn't be a multiview buffer even when stereoscopic rendering is used.
 				ERR_FAIL_COND_MSG(p_params->view_count > 1, "Multiview not supported for SDF pass");
@@ -530,7 +541,8 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 			if (shader != prev_shader || pipeline_hash != prev_pipeline_hash) {
 				RSE::PipelineSource pipeline_source = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
-				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader, pipeline_source);
+				// The deferred G-buffer variant has no ubershader to fall back on: wait for it.
+				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader || p_pass_mode == PASS_MODE_VB_GBUFFER, pipeline_source);
 
 				if (pipeline_rd.is_valid()) {
 					pipeline_valid = true;
@@ -709,6 +721,9 @@ void RenderForwardClustered::_render_list(RenderingDevice::DrawListID p_draw_lis
 		} break;
 		case PASS_MODE_DEPTH_MATERIAL: {
 			_render_list_template<PASS_MODE_DEPTH_MATERIAL>(p_draw_list, p_framebuffer_Format, p_params, p_from_element, p_to_element);
+		} break;
+		case PASS_MODE_VB_GBUFFER: {
+			_render_list_template<PASS_MODE_VB_GBUFFER>(p_draw_list, p_framebuffer_Format, p_params, p_from_element, p_to_element);
 		} break;
 		case PASS_MODE_SDF: {
 			_render_list_template<PASS_MODE_SDF>(p_draw_list, p_framebuffer_Format, p_params, p_from_element, p_to_element);
@@ -968,6 +983,153 @@ _FORCE_INLINE_ static uint32_t _indices_to_primitives(RSE::PrimitiveType p_primi
 	static const uint32_t subtractor[RSE::PRIMITIVE_MAX] = { 0, 0, 1, 0, 2 };
 	return (p_indices - subtractor[p_primitive]) / divisor[p_primitive];
 }
+void RenderForwardClustered::_vb_ensure_buffers(const Ref<RenderSceneBuffersRD> &p_render_buffers) {
+	if (p_render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_material_depth_name)) {
+		return;
+	}
+	const uint32_t usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	const Size2i size = p_render_buffers->get_internal_size();
+	p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_albedo_name, RD::DATA_FORMAT_R8G8B8A8_UNORM, usage, RD::TEXTURE_SAMPLES_1, size);
+	p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_material_name, RD::DATA_FORMAT_R8G8B8A8_UNORM, usage, RD::TEXTURE_SAMPLES_1, size);
+	p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_emission_name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size);
+	p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_normals_name, RD::DATA_FORMAT_R16G16B16A16_UNORM, usage, RD::TEXTURE_SAMPLES_1, size);
+	p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_instance_name, RD::DATA_FORMAT_R16_UINT, usage, RD::TEXTURE_SAMPLES_1, size);
+	p_render_buffers->create_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_material_depth_name, RD::DATA_FORMAT_D16_UNORM, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, size);
+}
+
+void RenderForwardClustered::_vb_classify(const Ref<RenderSceneBuffersRD> &p_render_buffers) {
+	RID framebuffer = FramebufferCacheRD::get_singleton()->get_cache(p_render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_material_depth_name));
+	RD::FramebufferFormatID format = RD::get_singleton()->framebuffer_get_format(framebuffer);
+	RID shader = vb.classify_shader.version_get_shader(vb.classify_version, 0);
+	if (vb.classify_pipeline.is_null() || vb.classify_framebuffer_format != format) {
+		if (vb.classify_pipeline.is_valid()) {
+			RD::get_singleton()->free_rid(vb.classify_pipeline);
+		}
+		RD::PipelineDepthStencilState depth_state;
+		depth_state.enable_depth_test = true;
+		depth_state.enable_depth_write = true;
+		depth_state.depth_compare_operator = RD::COMPARE_OP_ALWAYS;
+		vb.classify_pipeline = RD::get_singleton()->render_pipeline_create(shader, format, RD::INVALID_ID, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), depth_state, RD::PipelineColorBlendState(), 0);
+		vb.classify_framebuffer_format = format;
+	}
+
+	RID sampler = RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	Vector<RID> sampler_texture = { sampler, p_render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_instance_name) };
+	RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(shader, 0, RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, sampler_texture));
+
+	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
+	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, vb.classify_pipeline);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set, 0);
+	RD::get_singleton()->draw_list_draw(draw_list, false, 1, 3);
+	RD::get_singleton()->draw_list_end();
+}
+
+void RenderForwardClustered::_vb_render_lighting(RenderDataRD *p_render_data, RID p_framebuffer, uint32_t p_color_pass_flags, RID p_render_pass_uniform_set, const SceneShaderForwardClustered::ShaderSpecialization &p_base_specialization) {
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	const RenderList &rl = render_list[RENDER_LIST_VB];
+	RD::FramebufferFormatID framebuffer_format = RD::get_singleton()->framebuffer_get_format(p_framebuffer);
+
+	uint32_t pipeline_flags = 0;
+	if (p_color_pass_flags & COLOR_PASS_FLAG_SEPARATE_SPECULAR) {
+		pipeline_flags |= SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_SEPARATE_SPECULAR;
+	}
+	if (p_color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) {
+		pipeline_flags |= SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS;
+	}
+
+	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0u, p_render_data->render_region);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, render_base_uniform_set, SCENE_UNIFORM_SET);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, p_render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, scene_shader.default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
+
+	// Each instance's triangle is clipped to the screen rectangle of its bounds, so the depth test only
+	// runs where the instance can be.
+	const Projection view_projection = p_render_data->scene_data->cam_projection * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
+	const Size2 screen_size = rb->get_internal_size();
+	const Rect2 screen_rect = Rect2(Vector2(), screen_size);
+
+	RID gbuffer_uniform_set;
+	RID prev_pipeline;
+	RID prev_material_uniform_set;
+	SceneState::PushConstant push_constant = {};
+	for (uint32_t i = 0; i < rl.elements.size(); i++) {
+		const GeometryInstanceSurfaceDataCache *surf = rl.elements[i];
+		const RenderElementInfo &element_info = rl.element_info[i];
+		SceneShaderForwardClustered::ShaderData *shader = surf->shader;
+		surf->material->set_as_used();
+
+		SceneShaderForwardClustered::ShaderData::PipelineKey pipeline_key;
+		pipeline_key.vertex_format_id = RD::INVALID_ID;
+		pipeline_key.framebuffer_format_id = framebuffer_format;
+		pipeline_key.cull_mode = RD::POLYGON_CULL_DISABLED;
+		pipeline_key.primitive_type = RSE::PRIMITIVE_TRIANGLES;
+		pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_VB_LIGHTING;
+		pipeline_key.color_pass_flags = pipeline_flags;
+		pipeline_key.shader_specialization = p_base_specialization;
+		pipeline_key.shader_specialization.use_light_soft_shadows = element_info.uses_softshadow;
+		pipeline_key.shader_specialization.use_light_projector = element_info.uses_projector;
+		pipeline_key.shader_specialization.use_directional_soft_shadows = p_render_data->directional_light_soft_shadows;
+		pipeline_key.shader_specialization.use_forward_gi = element_info.uses_forward_gi;
+		RID pipeline = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_key.hash(), true, RSE::PIPELINE_SOURCE_SPECIALIZATION);
+		if (pipeline.is_null()) {
+			continue;
+		}
+
+		if (gbuffer_uniform_set.is_null()) {
+			// Same layout in every material's lighting variant.
+			RID shader_rd = shader->get_shader_variant(SceneShaderForwardClustered::PIPELINE_VERSION_VB_LIGHTING, pipeline_flags, false);
+			gbuffer_uniform_set = UniformSetCacheRD::get_singleton()->get_cache(shader_rd, 4,
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, rb->get_depth_texture()),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_albedo_name)),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_material_name)),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_emission_name)),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_normals_name)),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_instance_name)));
+			RD::get_singleton()->draw_list_bind_uniform_set(draw_list, gbuffer_uniform_set, 4);
+		}
+
+		if (pipeline != prev_pipeline) {
+			RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, pipeline);
+			prev_pipeline = pipeline;
+		}
+		if (surf->material_uniform_set != prev_material_uniform_set) {
+			if (surf->material_uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(surf->material_uniform_set)) {
+				RD::get_singleton()->draw_list_bind_uniform_set(draw_list, surf->material_uniform_set, MATERIAL_UNIFORM_SET);
+			}
+			prev_material_uniform_set = surf->material_uniform_set;
+		}
+
+		Rect2 rect = screen_rect;
+		const AABB &aabb = surf->owner->transformed_aabb;
+		Vector2 rect_min = Vector2(1e20, 1e20);
+		Vector2 rect_max = Vector2(-1e20, -1e20);
+		bool behind = false;
+		for (int j = 0; j < 8; j++) {
+			Vector4 clip = view_projection.xform(Vector4(aabb.get_endpoint(j).x, aabb.get_endpoint(j).y, aabb.get_endpoint(j).z, 1.0));
+			if (clip.w <= 0.0001) {
+				behind = true; // Crosses the camera plane: keep the whole screen.
+				break;
+			}
+			const Vector2 ndc = Vector2(clip.x, clip.y) / clip.w;
+			const Vector2 pixel = Vector2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * screen_size;
+			rect_min = rect_min.min(pixel);
+			rect_max = rect_max.max(pixel);
+		}
+		if (!behind) {
+			rect = screen_rect.intersection(Rect2(rect_min.floor() - Vector2(1, 1), (rect_max - rect_min).ceil() + Vector2(3, 3)));
+			if (rect.has_area() == false) {
+				continue;
+			}
+		}
+		RD::get_singleton()->draw_list_enable_scissor(draw_list, rect);
+
+		push_constant.base_index = i; // Instance index; its depth (+ 1) was classified into the material depth.
+		RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, sizeof(SceneState::PushConstant) - sizeof(SceneState::PushConstantUbershader));
+		RD::get_singleton()->draw_list_draw(draw_list, false, 1, 3);
+	}
+	RD::get_singleton()->draw_list_end();
+}
+
 void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	uint64_t frame = RSG::rasterizer->get_frame_number();
@@ -992,9 +1154,10 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 	if (!p_append) {
 		rl->clear();
 		if (p_render_list == RENDER_LIST_OPAQUE) {
-			// Opaque fills motion and alpha lists.
+			// Opaque fills motion, alpha and deferred lists.
 			render_list[RENDER_LIST_MOTION].clear();
 			render_list[RENDER_LIST_ALPHA].clear();
+			render_list[RENDER_LIST_VB].clear();
 		}
 	}
 
@@ -1209,8 +1372,18 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 					force_alpha = true;
 				}
 
+				bool deferred = false;
 				if (!force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
-					rl->add_element(surf);
+					// The instance index + 1 must fit the 16-bit instance and material depth buffers.
+					deferred = vb.frame_enabled && p_render_list == RENDER_LIST_OPAQUE && surf->uses_vb && surf->cluster_lod_active && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE) && render_list[RENDER_LIST_VB].elements.size() < 65534;
+					if (deferred) {
+						if (!scene_shader.shader.is_group_enabled(SceneShaderForwardClustered::SHADER_GROUP_VB)) {
+							scene_shader.enable_vb_shader_group();
+						}
+						render_list[RENDER_LIST_VB].add_element(surf);
+					} else {
+						rl->add_element(surf);
+					}
 				}
 
 				if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
@@ -1219,7 +1392,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 					if (uses_gi) {
 						surf->sort.uses_forward_gi = 1;
 					}
-				} else if (p_using_motion_pass && (uses_motion || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_MOTION_VECTOR))) {
+				} else if (!deferred && p_using_motion_pass && (uses_motion || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_MOTION_VECTOR))) {
 					surf->color_pass_inclusion_mask = COLOR_PASS_FLAG_MOTION_VECTORS;
 					render_list[RENDER_LIST_MOTION].add_element(surf);
 				} else {
@@ -2287,15 +2460,24 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		rb->create_texture(RB_SCOPE_GI, RB_TEX_REFLECTION, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, rb->get_internal_size());
 	}
 
+	// Deferred lighting of cluster LOD surfaces needs the depth pre-pass (its depth test hides them behind
+	// other opaque surfaces) and one single-sampled view; the motion pass of upscalers is not handled.
+	vb.frame_enabled = GLOBAL_GET_CACHED(bool, "rendering/mesh_lod/cluster_lod/deferred_lighting") && !is_reflection_probe && rb_data.is_valid() && scene_shader.depth_prepass_enabled &&
+			p_render_data->scene_data->view_count == 1 && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && !using_motion_pass &&
+			!using_voxelgi && get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED;
+
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi || ce_provides_indirect_light, using_motion_pass);
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
 	render_list[RENDER_LIST_MOTION].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
+	render_list[RENDER_LIST_VB].sort_by_key();
 
 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
 	_fill_instance_data(RENDER_LIST_MOTION, render_info);
 	_fill_instance_data(RENDER_LIST_ALPHA, render_info);
+	_fill_instance_data(RENDER_LIST_VB, render_info);
+	const bool vb_active = vb.frame_enabled && !render_list[RENDER_LIST_VB].elements.is_empty();
 
 	RD::get_singleton()->draw_command_end_label();
 
@@ -2536,6 +2718,25 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 
+	if (vb_active && depth_pre_pass) {
+		RENDER_TIMESTAMP("Render Deferred G-Buffer");
+		RD::get_singleton()->draw_command_begin_label("Render Deferred G-Buffer");
+
+		rb_data->ensure_normal_roughness_texture();
+		_vb_ensure_buffers(rb);
+		RID gbuffer_framebuffer = FramebufferCacheRD::get_singleton()->get_cache(rb_data->get_normal_roughness(), rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_albedo_name), rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_material_name), rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_emission_name), rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_normals_name), rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_instance_name), rb->get_depth_texture());
+		RID vb_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_VB, nullptr, false, RID(), samplers, depth_prepass_uniform_buffer_index);
+		RenderListParameters render_list_params(render_list[RENDER_LIST_VB].elements.ptr(), render_list[RENDER_LIST_VB].element_info.ptr(), render_list[RENDER_LIST_VB].elements.size(), reverse_cull, PASS_MODE_VB_GBUFFER, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, vb_rp_uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, base_specialization, true);
+		render_list_params.cluster_culled = true;
+		Vector<Color> gbuffer_clear;
+		gbuffer_clear.resize_initialized(6);
+		// Only the instance buffer is cleared: the pre-pass wrote normal/roughness, the rest is read where an instance is.
+		_render_list_with_draw_list(&render_list_params, gbuffer_framebuffer, RD::DrawFlags(RD::DRAW_CLEAR_COLOR_5), gbuffer_clear, 0.0f, 0u, p_render_data->render_region);
+		_vb_classify(rb);
+
+		RD::get_singleton()->draw_command_end_label();
+	}
+
 	{
 		if (ce_pre_opaque_resolved_color) {
 			// We haven't rendered color data yet so...
@@ -2609,6 +2810,18 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
 			render_list_params.cluster_culled = true;
 			_render_list_with_draw_list(&render_list_params, opaque_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | (depth_pre_pass ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0u, p_render_data->render_region);
+		}
+
+		if (vb_active && depth_pre_pass) {
+			RENDER_TIMESTAMP("Render Deferred Lighting");
+			RD::get_singleton()->draw_command_begin_label("Render Deferred Lighting");
+			// The opaque pass attachments, with the material depth in place of the scene depth.
+			RID specular = (color_pass_flags & COLOR_PASS_FLAG_SEPARATE_SPECULAR) ? rb_data->get_specular() : RID();
+			RID velocity = (color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) ? rb->get_velocity_buffer(false) : RID();
+			RID lighting_framebuffer = FramebufferCacheRD::get_singleton()->get_cache(rb->get_internal_texture(), specular, velocity, rb->get_texture(RB_SCOPE_FORWARD_CLUSTERED, vb_material_depth_name));
+			RID vb_rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_VB, p_render_data, false, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
+			_vb_render_lighting(p_render_data, lighting_framebuffer, color_pass_flags, vb_rp_uniform_set, base_specialization);
+			RD::get_singleton()->draw_command_end_label();
 		}
 
 		RD::get_singleton()->draw_command_end_label();
@@ -4718,6 +4931,8 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 			cut.allow_cone = false;
 		}
 	}
+	// Deferred lighting rebuilds motion from the instance transform, so no deformed meshes.
+	sdcache->uses_vb = sdcache->uses_cluster_lod && p_material->shader_data->vb_capable && ginstance->mesh_instance.is_null();
 
 	if (ginstance->data->dirty_dependencies) {
 		RSG::utilities->base_update_dependency(p_mesh, &ginstance->data->dependency_tracker);
@@ -5669,6 +5884,13 @@ RenderForwardClustered::RenderForwardClustered() {
 	{
 		Vector<String> modes;
 		modes.push_back("\n");
+		vb.classify_shader.initialize(modes);
+		vb.classify_version = vb.classify_shader.version_create();
+	}
+
+	{
+		Vector<String> modes;
+		modes.push_back("\n");
 		best_fit_normal.shader.initialize(modes);
 		best_fit_normal.shader_version = best_fit_normal.shader.version_create();
 		best_fit_normal.pipeline = RD::get_singleton()->compute_pipeline_create(best_fit_normal.shader.version_get_shader(best_fit_normal.shader_version, 0));
@@ -5784,6 +6006,10 @@ RenderForwardClustered::~RenderForwardClustered() {
 
 	RD::get_singleton()->free_rid(cluster_lod.pipeline);
 	cluster_lod.shader.version_free(cluster_lod.shader_version);
+	if (vb.classify_pipeline.is_valid()) {
+		RD::get_singleton()->free_rid(vb.classify_pipeline);
+	}
+	vb.classify_shader.version_free(vb.classify_version);
 	RD::get_singleton()->free_rid(best_fit_normal.pipeline);
 	RD::get_singleton()->free_rid(best_fit_normal.texture);
 	best_fit_normal.shader.version_free(best_fit_normal.shader_version);

@@ -41,6 +41,7 @@
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/cluster_lod_cut.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/vb_classify.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
 
 #ifdef METAL_ENABLED
@@ -81,6 +82,7 @@ class RenderForwardClustered : public RendererSceneRenderRD {
 		RENDER_LIST_MOTION, //used for opaque objects with motion
 		RENDER_LIST_ALPHA, //used for transparent objects
 		RENDER_LIST_SECONDARY, //used for shadows and other objects
+		RENDER_LIST_VB, //used for deferred-lit cluster LOD surfaces
 		RENDER_LIST_MAX
 	};
 
@@ -227,6 +229,21 @@ private:
 		uint32_t shadow_pass_key = 0; // Set while filling a shadow pass that can be culled.
 	} cluster_lod;
 
+	// Deferred lighting of cluster LOD surfaces (virtual geometry step 3): a G-buffer pass after the depth
+	// pre-pass, a pass writing each pixel's instance into a material depth, then per instance a full-screen
+	// triangle at that depth runs the material's lighting with an EQUAL depth test.
+	struct VisibilityBuffer {
+		VbClassifyShaderRD classify_shader;
+		RID classify_version;
+		RID classify_pipeline;
+		RD::FramebufferFormatID classify_framebuffer_format = RD::INVALID_FORMAT_ID;
+		bool frame_enabled = false; // Set before filling the render lists.
+	} vb;
+
+	void _vb_ensure_buffers(const Ref<RenderSceneBuffersRD> &p_render_buffers);
+	void _vb_classify(const Ref<RenderSceneBuffersRD> &p_render_buffers);
+	void _vb_render_lighting(RenderDataRD *p_render_data, RID p_framebuffer, uint32_t p_color_pass_flags, RID p_render_pass_uniform_set, const SceneShaderForwardClustered::ShaderSpecialization &p_base_specialization);
+
 	class GeometryInstanceForwardClustered;
 	void _cluster_lod_cut_free(ClusterLODCut &p_cut);
 	void _cluster_lod_request(GeometryInstanceForwardClustered *p_instance, uint32_t p_surface_index, const RenderDataRD *p_render_data, bool p_camera_pass);
@@ -263,6 +280,7 @@ private:
 		PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI,
 		PASS_MODE_DEPTH_MATERIAL,
 		PASS_MODE_SDF,
+		PASS_MODE_VB_GBUFFER,
 		PASS_MODE_MAX
 	};
 
@@ -478,7 +496,7 @@ private:
 		uint32_t max_lightmaps;
 		RID lightmap_buffer;
 
-		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY") };
+		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u>("RENDER_LIST_VB") };
 		InstanceData *curr_gpu_ptr[RENDER_LIST_MAX] = {};
 
 		LightmapCaptureData *lightmap_captures = nullptr;
@@ -614,6 +632,7 @@ private:
 		bool uses_lightmap_specular = false;
 		bool uses_cluster_lod = false;
 		bool cluster_lod_active = false; // This frame: draw the cluster cut (else mesh LODs).
+		bool uses_vb = false; // Cluster LOD surface whose material the deferred lighting pass can shade.
 		uint32_t color_pass_inclusion_mask = 0;
 
 		void *surface = nullptr;
