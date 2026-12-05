@@ -1586,6 +1586,14 @@ Array ArrayMesh::_get_surfaces() const {
 			data["blend_shapes"] = surface.blend_shape_data;
 		}
 
+		if (surface.cluster_info.size()) {
+			Array cluster_lod;
+			cluster_lod.push_back(PackedInt32Array(surface.cluster_indices));
+			cluster_lod.push_back(PackedInt32Array(surface.cluster_info));
+			cluster_lod.push_back(PackedFloat32Array(surface.cluster_bounds));
+			data["cluster_lod"] = cluster_lod;
+		}
+
 		if (surfaces[i].material.is_valid()) {
 			data["material"] = surfaces[i].material;
 		}
@@ -1669,6 +1677,14 @@ void ArrayMesh::_set_surfaces(const Array &p_surfaces) {
 
 		if (d.has("blend_shapes")) {
 			surface.blend_shape_data = d["blend_shapes"];
+		}
+
+		if (d.has("cluster_lod")) {
+			Array cluster_lod = d["cluster_lod"];
+			ERR_FAIL_COND(cluster_lod.size() != 3);
+			surface.cluster_indices = cluster_lod[0];
+			surface.cluster_info = cluster_lod[1];
+			surface.cluster_bounds = cluster_lod[2];
 		}
 
 		Ref<Material> material;

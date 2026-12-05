@@ -548,7 +548,10 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		}
 
 		if (pipeline_valid) {
-			if (!emulate_point_size) {
+			const bool cluster_draw = surf->uses_cluster_lod && mesh_surface == surf->surface && !emulate_point_size && !(surf->owner->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES));
+			if (cluster_draw) {
+				index_array_rd = surf->owner->cluster_cuts[surf->surface_index].index_array;
+			} else if (!emulate_point_size) {
 				index_array_rd = mesh_storage->mesh_surface_get_index_array(mesh_surface, element_info.lod_index);
 			} else {
 				index_array_rd = RID();
@@ -617,6 +620,8 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 					WARN_PRINT("Indirect draws are not supported when emulating point size.");
 				}
 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
+			} else if (cluster_draw) {
+				RD::get_singleton()->draw_list_draw_indirect(draw_list, true, surf->owner->cluster_cuts[surf->surface_index].args_buffer, 0, 1, 0);
 			} else if (indirect) {
 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
 			} else {
@@ -893,7 +898,7 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 
 		scene_state.curr_gpu_ptr[p_render_list][i + p_offset] = instance_data;
 
-		const bool cant_repeat = instance_data.flags & INSTANCE_DATA_FLAG_MULTIMESH || inst->mesh_instance.is_valid();
+		const bool cant_repeat = instance_data.flags & INSTANCE_DATA_FLAG_MULTIMESH || inst->mesh_instance.is_valid() || surface->uses_cluster_lod;
 
 		if (prev_surface != nullptr && !cant_repeat && prev_surface->sort.sort_key1 == surface->sort.sort_key1 && prev_surface->sort.sort_key2 == surface->sort.sort_key2 && prev_surface->uses_lightmap_specular == surface->uses_lightmap_specular && inst->mirror == prev_surface->owner->mirror && repeats < RenderElementInfo::MAX_REPEATS) {
 			//this element is the same as the previous one, count repeats to draw it using instancing
@@ -1126,7 +1131,10 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 			surf->uses_lightmap_specular = false;
 
 			// LOD
-			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface)) {
+			if (surf->uses_cluster_lod && !(inst->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES))) {
+				surf->sort.lod_index = 0;
+				_cluster_lod_request(inst, surf->surface_index, p_render_data);
+			} else if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface)) {
 				uint32_t indices = 0;
 				surf->sort.lod_index = mesh_storage->mesh_surface_get_lod(surf->surface, inst->lod_model_scale * inst->lod_bias, lod_distance * p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, indices);
 				if (p_render_data->render_info) {
@@ -1225,6 +1233,69 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 	if (p_render_list == RENDER_LIST_OPAQUE && lightmap_captures_used) {
 		RD::get_singleton()->buffer_update(scene_state.lightmap_capture_buffer, 0, sizeof(LightmapCaptureData) * lightmap_captures_used, scene_state.lightmap_captures);
 	}
+
+	_cluster_lod_flush();
+}
+
+void RenderForwardClustered::_cluster_lod_cut_free(ClusterLODCut &p_cut) {
+	if (p_cut.index_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(p_cut.index_buffer); // Frees the index array and uniform set too.
+	}
+	if (p_cut.args_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(p_cut.args_buffer);
+	}
+	p_cut = ClusterLODCut();
+}
+
+void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardClustered *p_instance, uint32_t p_surface_index, const RenderDataRD *p_render_data) {
+	ClusterLODCut &cut = p_instance->cluster_cuts[p_surface_index];
+	// Same rule as mesh LODs: error * scale / distance against the screen threshold. In mesh space the scale cancels out.
+	const Vector3 view = p_instance->transform.affine_inverse().xform(p_render_data->scene_data->main_cam_transform.origin);
+	const float threshold = p_render_data->scene_data->screen_mesh_lod_threshold * p_render_data->scene_data->lod_distance_multiplier / MAX(p_instance->lod_bias, 0.0001f);
+	if (cut.view == view && cut.threshold == threshold) {
+		return; // The cut on the GPU is still right.
+	}
+	cluster_lod.pending.push_back(&cut);
+	cut.view = view;
+	cut.threshold = threshold;
+}
+
+void RenderForwardClustered::_cluster_lod_flush() {
+	if (cluster_lod.pending.is_empty()) {
+		return;
+	}
+	const uint32_t args[5] = { 0, 1, 0, 0, 0 };
+	for (ClusterLODCut *cut : cluster_lod.pending) {
+		RD::get_singleton()->buffer_update(cut->args_buffer, 0, sizeof(args), args);
+	}
+
+	struct PushConstant {
+		float view[3];
+		float threshold;
+		uint32_t cluster_count;
+		uint32_t groups_x;
+		uint32_t max_index_count;
+		uint32_t pad;
+	};
+
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, cluster_lod.pipeline);
+	for (ClusterLODCut *cut : cluster_lod.pending) {
+		PushConstant pc;
+		pc.view[0] = cut->view.x;
+		pc.view[1] = cut->view.y;
+		pc.view[2] = cut->view.z;
+		pc.threshold = cut->threshold;
+		pc.cluster_count = cut->cluster_count;
+		pc.groups_x = MIN(cut->cluster_count, 65535u);
+		pc.max_index_count = cut->max_index_count;
+		pc.pad = 0;
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, cut->uniform_set, 0);
+		RD::get_singleton()->compute_list_set_push_constant(compute_list, &pc, sizeof(pc));
+		RD::get_singleton()->compute_list_dispatch(compute_list, pc.groups_x, (cut->cluster_count + pc.groups_x - 1) / pc.groups_x, 1);
+	}
+	RD::get_singleton()->compute_list_end();
+	cluster_lod.pending.clear();
 }
 
 void RenderForwardClustered::_setup_voxelgis(const PagedArray<RID> &p_voxelgis) {
@@ -4404,6 +4475,36 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 	sdcache->primitive = mesh_storage->mesh_surface_get_primitive(sdcache->surface);
 	sdcache->surface_index = p_surface;
 
+	const auto *cluster = mesh_storage->mesh_surface_get_cluster_lod(sdcache->surface);
+	sdcache->uses_cluster_lod = cluster != nullptr && !p_material->shader_data->uses_point_size;
+	if (sdcache->uses_cluster_lod) {
+		if (ginstance->cluster_cuts.size() <= p_surface) {
+			ginstance->cluster_cuts.resize(p_surface + 1);
+		}
+		ClusterLODCut &cut = ginstance->cluster_cuts[p_surface];
+		if (cut.source != cluster->cluster_buffer || !RD::get_singleton()->uniform_set_is_valid(cut.uniform_set)) {
+			_cluster_lod_cut_free(cut);
+			cut.source = cluster->cluster_buffer;
+			cut.cluster_count = cluster->cluster_count;
+			cut.max_index_count = cluster->max_cut_index_count;
+			cut.index_buffer = RD::get_singleton()->index_buffer_create(cut.max_index_count, RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(), false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
+			cut.index_array = RD::get_singleton()->index_array_create(cut.index_buffer, 0, cut.max_index_count);
+			const uint32_t args[5] = { 0, 1, 0, 0, 0 };
+			cut.args_buffer = RD::get_singleton()->storage_buffer_create(sizeof(args), Span<uint8_t>(reinterpret_cast<const uint8_t *>(args), sizeof(args)), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+			Vector<RD::Uniform> uniforms;
+			const RID buffers[4] = { cluster->cluster_buffer, cluster->index_buffer, cut.index_buffer, cut.args_buffer };
+			for (uint32_t i = 0; i < 4; i++) {
+				RD::Uniform u;
+				u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+				u.binding = i;
+				u.append_id(buffers[i]);
+				uniforms.push_back(u);
+			}
+			cut.uniform_set = RD::get_singleton()->uniform_set_create(uniforms, cluster_lod.shader.version_get_shader(cluster_lod.shader_version, 0), 0);
+			cut.threshold = -1.0;
+		}
+	}
+
 	if (ginstance->data->dirty_dependencies) {
 		RSG::utilities->base_update_dependency(p_mesh, &ginstance->data->dependency_tracker);
 	}
@@ -5127,6 +5228,10 @@ void RenderForwardClustered::geometry_instance_free(RenderGeometryInstance *p_ge
 		geometry_instance_surface_alloc.free(surf);
 		surf = next;
 	}
+	for (ClusterLODCut &cut : ginstance->cluster_cuts) {
+		_cluster_lod_cut_free(cut);
+	}
+	ginstance->cluster_cuts.clear();
 	memdelete(ginstance->data);
 	geometry_instance_alloc.free(ginstance);
 }
@@ -5336,6 +5441,14 @@ RenderForwardClustered::RenderForwardClustered() {
 	{
 		Vector<String> modes;
 		modes.push_back("\n");
+		cluster_lod.shader.initialize(modes);
+		cluster_lod.shader_version = cluster_lod.shader.version_create();
+		cluster_lod.pipeline = RD::get_singleton()->compute_pipeline_create(cluster_lod.shader.version_get_shader(cluster_lod.shader_version, 0));
+	}
+
+	{
+		Vector<String> modes;
+		modes.push_back("\n");
 		best_fit_normal.shader.initialize(modes);
 		best_fit_normal.shader_version = best_fit_normal.shader.version_create();
 		best_fit_normal.pipeline = RD::get_singleton()->compute_pipeline_create(best_fit_normal.shader.version_get_shader(best_fit_normal.shader_version, 0));
@@ -5449,6 +5562,8 @@ RenderForwardClustered::~RenderForwardClustered() {
 	RD::get_singleton()->free_rid(shadow_sampler);
 	RSG::light_storage->directional_shadow_atlas_set_size(0);
 
+	RD::get_singleton()->free_rid(cluster_lod.pipeline);
+	cluster_lod.shader.version_free(cluster_lod.shader_version);
 	RD::get_singleton()->free_rid(best_fit_normal.pipeline);
 	RD::get_singleton()->free_rid(best_fit_normal.texture);
 	best_fit_normal.shader.version_free(best_fit_normal.shader_version);

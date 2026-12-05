@@ -40,6 +40,7 @@
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/cluster_lod_cut.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
 
 #ifdef METAL_ENABLED
@@ -178,6 +179,32 @@ private:
 	void _update_render_base_uniform_set();
 	RID _setup_sdfgi_render_pass_uniform_set(RID p_albedo_texture, RID p_emission_texture, RID p_emission_aniso_texture, RID p_geom_facing_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index);
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas = false);
+
+	// Cluster LOD: per instance and surface, a cut of the surface's cluster hierarchy, picked on the GPU
+	// for the main camera and drawn indirectly by every pass (shadows included).
+	struct ClusterLODCut {
+		RID source; // Cluster buffer of the mesh surface the buffers below were made for.
+		RID index_buffer;
+		RID index_array;
+		RID args_buffer;
+		RID uniform_set;
+		uint32_t cluster_count = 0;
+		uint32_t max_index_count = 0;
+		Vector3 view;
+		float threshold = -1.0;
+	};
+
+	struct ClusterLOD {
+		ClusterLodCutShaderRD shader;
+		RID shader_version;
+		RID pipeline;
+		LocalVector<ClusterLODCut *> pending;
+	} cluster_lod;
+
+	class GeometryInstanceForwardClustered;
+	void _cluster_lod_cut_free(ClusterLODCut &p_cut);
+	void _cluster_lod_request(GeometryInstanceForwardClustered *p_instance, uint32_t p_surface_index, const RenderDataRD *p_render_data);
+	void _cluster_lod_flush();
 
 	struct BestFitNormal {
 		BestFitNormalShaderRD shader;
@@ -553,6 +580,7 @@ private:
 		uint32_t flags = 0;
 		uint32_t surface_index = 0;
 		bool uses_lightmap_specular = false;
+		bool uses_cluster_lod = false;
 		uint32_t color_pass_inclusion_mask = 0;
 
 		void *surface = nullptr;
@@ -602,6 +630,7 @@ private:
 		Transform3D prev_transform;
 		RID voxel_gi_instances[MAX_VOXEL_GI_INSTANCESS_PER_INSTANCE];
 		GeometryInstanceSurfaceDataCache *surface_caches = nullptr;
+		LocalVector<ClusterLODCut> cluster_cuts; // By surface index.
 		SelfList<GeometryInstanceForwardClustered> dirty_list_element;
 
 		GeometryInstanceForwardClustered() :

@@ -107,6 +107,11 @@ struct SurfaceData {
 
 	Vector4 uv_scale;
 
+	// Cluster LOD hierarchy (optional, see RenderingServer::mesh_surface_set_cluster_lod).
+	Vector<int32_t> cluster_indices;
+	Vector<int32_t> cluster_info;
+	Vector<float> cluster_bounds;
+
 	RID material;
 };
 

@@ -96,6 +96,9 @@ public:
 		s->blend_shape_data = p_surface.blend_shape_data;
 		s->uv_scale = p_surface.uv_scale;
 		s->material = p_surface.material;
+		s->cluster_indices = p_surface.cluster_indices;
+		s->cluster_info = p_surface.cluster_info;
+		s->cluster_bounds = p_surface.cluster_bounds;
 		m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
 	}
 
@@ -130,6 +133,17 @@ public:
 		s.material = p_material;
 		m->surfaces.set(p_surface, s);
 		m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MATERIAL);
+	}
+	virtual void mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds) override {
+		// Kept so that a mesh saved without a GPU (headless import) keeps its hierarchy.
+		DummyMesh *m = mesh_owner.get_or_null(p_mesh);
+		ERR_FAIL_NULL(m);
+		ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, m->surfaces.size());
+		RenderingServerTypes::SurfaceData s = m->surfaces.get(p_surface);
+		s.cluster_indices = p_indices;
+		s.cluster_info = p_cluster_info;
+		s.cluster_bounds = p_cluster_bounds;
+		m->surfaces.set(p_surface, s);
 	}
 	virtual RID mesh_surface_get_material(RID p_mesh, int p_surface) const override {
 		DummyMesh *m = mesh_owner.get_or_null(p_mesh);

@@ -514,6 +514,10 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	}
 
 	mesh->material_cache.clear();
+
+	if (!p_surface.cluster_info.is_empty()) {
+		mesh_surface_set_cluster_lod(p_mesh, mesh->surface_count - 1, p_surface.cluster_indices, p_surface.cluster_info, p_surface.cluster_bounds);
+	}
 }
 
 void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
@@ -545,6 +549,12 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 
 	if (s.blend_shape_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(s.blend_shape_buffer);
+	}
+
+	if (s.cluster_lod) {
+		RD::get_singleton()->free_rid(s.cluster_lod->index_buffer);
+		RD::get_singleton()->free_rid(s.cluster_lod->cluster_buffer);
+		memdelete(s.cluster_lod);
 	}
 
 	memdelete(p_mesh->surfaces[p_surface]);
@@ -668,6 +678,68 @@ RID MeshStorage::mesh_surface_get_material(RID p_mesh, int p_surface) const {
 	return mesh->surfaces[p_surface]->material;
 }
 
+void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds) {
+	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+	ERR_FAIL_NULL(mesh);
+	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
+	Mesh::Surface &s = *mesh->surfaces[p_surface];
+
+	if (s.cluster_lod) {
+		RD::get_singleton()->free_rid(s.cluster_lod->index_buffer);
+		RD::get_singleton()->free_rid(s.cluster_lod->cluster_buffer);
+		memdelete(s.cluster_lod);
+		s.cluster_lod = nullptr;
+	}
+
+	const int cluster_count = p_cluster_info.size() / 4;
+	if (cluster_count > 0) {
+		ERR_FAIL_COND_MSG(s.primitive != RSE::PRIMITIVE_TRIANGLES, "Cluster LOD needs a triangle surface.");
+		ERR_FAIL_COND(p_cluster_info.size() != cluster_count * 4 || p_cluster_bounds.size() != cluster_count * 16 || p_indices.is_empty());
+
+		// Per cluster 12 values: own sphere, parent sphere, own error, parent error, first index, index count.
+		Vector<uint8_t> clusters;
+		clusters.resize(cluster_count * 12 * sizeof(float));
+		float *c = reinterpret_cast<float *>(clusters.ptrw());
+		const int32_t *info = p_cluster_info.ptr();
+		const float *b = p_cluster_bounds.ptr();
+		uint32_t finest = 0;
+		for (int i = 0; i < cluster_count; i++) {
+			const int32_t *ci = info + i * 4;
+			const float *cb = b + i * 16;
+			ERR_FAIL_COND(ci[0] < 0 || ci[1] < 0 || ci[0] + ci[1] > p_indices.size());
+			float *o = c + i * 12;
+			o[0] = cb[0];
+			o[1] = cb[1];
+			o[2] = cb[2];
+			o[3] = cb[3];
+			o[4] = cb[5];
+			o[5] = cb[6];
+			o[6] = cb[7];
+			o[7] = cb[8];
+			o[8] = cb[4];
+			o[9] = cb[9];
+			memcpy(&o[10], &ci[0], sizeof(int32_t));
+			memcpy(&o[11], &ci[1], sizeof(int32_t));
+			if (ci[2] == 0) {
+				finest += ci[1];
+			}
+		}
+		for (int i = 0; i < p_indices.size(); i++) {
+			ERR_FAIL_COND_MSG((uint32_t)p_indices[i] >= s.vertex_count, "Cluster LOD index out of the surface's vertices.");
+		}
+
+		s.cluster_lod = memnew(Mesh::Surface::ClusterLOD);
+		s.cluster_lod->cluster_count = cluster_count;
+		s.cluster_lod->max_cut_index_count = finest;
+		s.cluster_lod->index_buffer = RD::get_singleton()->storage_buffer_create(p_indices.size() * sizeof(int32_t), Span<uint8_t>(reinterpret_cast<const uint8_t *>(p_indices.ptr()), p_indices.size() * sizeof(int32_t)));
+		s.cluster_lod->cluster_buffer = RD::get_singleton()->storage_buffer_create(clusters.size(), clusters);
+		s.cluster_lod->info = p_cluster_info;
+		s.cluster_lod->bounds = p_cluster_bounds;
+	}
+
+	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
+}
+
 RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int p_surface) const {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RenderingServerTypes::SurfaceData());
@@ -711,6 +783,14 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 
 	if (s.blend_shape_buffer.is_valid()) {
 		sd.blend_shape_data = RD::get_singleton()->buffer_get_data(s.blend_shape_buffer);
+	}
+
+	if (s.cluster_lod) {
+		Vector<uint8_t> indices = RD::get_singleton()->buffer_get_data(s.cluster_lod->index_buffer);
+		sd.cluster_indices.resize(indices.size() / sizeof(int32_t));
+		memcpy(sd.cluster_indices.ptrw(), indices.ptr(), sd.cluster_indices.size() * sizeof(int32_t));
+		sd.cluster_info = s.cluster_lod->info;
+		sd.cluster_bounds = s.cluster_lod->bounds;
 	}
 
 	return sd;

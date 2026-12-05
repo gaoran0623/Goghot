@@ -430,6 +430,9 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	mesh->skeleton_aabb_version = 0;
 
 	s->material = new_surface.material;
+	s->cluster_indices = new_surface.cluster_indices;
+	s->cluster_info = new_surface.cluster_info;
+	s->cluster_bounds = new_surface.cluster_bounds;
 
 	mesh->surfaces = (Mesh::Surface **)memrealloc(mesh->surfaces, sizeof(Mesh::Surface *) * (mesh->surface_count + 1));
 	mesh->surfaces[mesh->surface_count] = s;
@@ -667,8 +670,21 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 	}
 
 	sd.uv_scale = s.uv_scale;
+	sd.cluster_indices = s.cluster_indices;
+	sd.cluster_info = s.cluster_info;
+	sd.cluster_bounds = s.cluster_bounds;
 
 	return sd;
+}
+
+void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds) {
+	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+	ERR_FAIL_NULL(mesh);
+	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
+	Mesh::Surface &s = *mesh->surfaces[p_surface];
+	s.cluster_indices = p_indices;
+	s.cluster_info = p_cluster_info;
+	s.cluster_bounds = p_cluster_bounds;
 }
 
 int MeshStorage::mesh_get_surface_count(RID p_mesh) const {

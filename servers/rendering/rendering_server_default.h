@@ -407,6 +407,7 @@ public:
 
 	FUNC3(mesh_surface_set_material, RID, int, RID)
 	FUNC2RC(RID, mesh_surface_get_material, RID, int)
+	FUNC5(mesh_surface_set_cluster_lod, RID, int, const Vector<int32_t> &, const Vector<int32_t> &, const Vector<float> &)
 
 	FUNC2RC(RenderingServerTypes::SurfaceData, mesh_get_surface, RID, int)
 

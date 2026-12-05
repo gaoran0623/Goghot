@@ -126,6 +126,17 @@ private:
 			LOD *lods = nullptr;
 			uint32_t lod_count = 0;
 
+			// Cluster LOD hierarchy: the renderer draws a per-instance cut of it (computed on the GPU).
+			struct ClusterLOD {
+				uint32_t cluster_count = 0;
+				uint32_t max_cut_index_count = 0; // Index count of the finest level; no cut is larger.
+				RID index_buffer; // Storage: indices of all clusters.
+				RID cluster_buffer; // Storage: per cluster own sphere, parent sphere, (own error, parent error, first index, index count).
+				Vector<int32_t> info; // As given, to return the surface (indices are read back from the GPU).
+				Vector<float> bounds;
+			};
+			ClusterLOD *cluster_lod = nullptr;
+
 			AABB aabb;
 
 			Vector<AABB> bone_aabbs;
@@ -391,6 +402,7 @@ public:
 
 	virtual void mesh_surface_set_material(RID p_mesh, int p_surface, RID p_material) override;
 	virtual RID mesh_surface_get_material(RID p_mesh, int p_surface) const override;
+	virtual void mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds) override;
 
 	virtual RenderingServerTypes::SurfaceData mesh_get_surface(RID p_mesh, int p_surface) const override;
 
@@ -462,6 +474,10 @@ public:
 	_FORCE_INLINE_ bool mesh_surface_has_lod(void *p_surface) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->lod_count > 0;
+	}
+
+	_FORCE_INLINE_ const Mesh::Surface::ClusterLOD *mesh_surface_get_cluster_lod(void *p_surface) const {
+		return reinterpret_cast<Mesh::Surface *>(p_surface)->cluster_lod;
 	}
 
 	_FORCE_INLINE_ uint32_t mesh_surface_get_vertices_drawn_count(void *p_surface) const {
