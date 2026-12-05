@@ -4,11 +4,11 @@
 
 #VERSION_DEFINES
 
-// Picks the cut of a surface's cluster LOD hierarchy for one view and compacts the chosen clusters'
-// indices into an index buffer drawn indirectly (all passes), and the ones inside the camera frustum
-// and not facing away into a second one (camera passes). One workgroup per cluster.
-// A cluster is drawn when projected(own) <= threshold < projected(parent); neighbours compute the
-// same value for the group they share, so the cut has no cracks.
+// Picks the cut of a surface's cluster LOD hierarchy for one view: one thread per cluster, and every
+// chosen cluster becomes an indexed indirect draw of its own index range. A cluster is chosen when
+// projected(own) <= threshold < projected(parent); neighbours compute the same value for the group
+// they share, so the cut has no cracks. The chosen clusters inside the frustum (and, for camera passes,
+// not facing away) also go to a second, culled draw list.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -22,58 +22,47 @@ struct Cluster {
 	uint index_count;
 };
 
-layout(set = 0, binding = 0, std430) restrict readonly buffer Clusters {
-	Cluster data[];
-}
-clusters;
-
-layout(set = 0, binding = 1, std430) restrict readonly buffer SourceIndices {
-	uint data[];
-}
-source_indices;
-
-layout(set = 0, binding = 2, std430) restrict writeonly buffer CutIndices {
-	uint data[];
-}
-cut_indices;
-
-layout(set = 0, binding = 3, std430) restrict buffer DrawArgs {
+struct DrawCommand {
 	uint index_count;
 	uint instance_count;
 	uint first_index;
 	int vertex_offset;
 	uint first_instance;
-	uint culled_index_count;
-	uint culled_instance_count;
-	uint culled_first_index;
-	int culled_vertex_offset;
-	uint culled_first_instance;
-}
-draw_args;
+};
 
-layout(set = 0, binding = 4, std430) restrict writeonly buffer CulledIndices {
-	uint data[];
+layout(set = 0, binding = 0, std430) restrict readonly buffer Clusters {
+	Cluster data[];
 }
-culled_indices;
+clusters;
+
+// All chosen clusters, then (from cluster_count on) the culled ones; a shadow pass list has only the culled ones, from 0.
+layout(set = 0, binding = 1, std430) restrict writeonly buffer Draws {
+	DrawCommand data[];
+}
+draws;
+
+layout(set = 0, binding = 2, std430) restrict buffer DrawCounts {
+	uint draw_count;
+	uint culled_draw_count;
+}
+draw_counts;
 
 #define FLAG_FRUSTUM 1
 #define FLAG_CONE 2
+#define FLAG_CULLED_ONLY 4 // Shadow pass cut: only the culled list.
 
 layout(push_constant, std430) uniform Params {
 	vec3 view; // Mesh space.
 	float threshold;
-	uint cluster_count;
+	uint cluster_count; // Tested: the coarsest ones (sorted by parent error), the others cannot be chosen.
 	uint groups_x;
-	uint max_index_count;
+	uint culled_base; // Where the culled list starts (all clusters).
 	uint flags;
-	vec3 cull_view; // Mesh space camera of the culled cut.
-	float pad;
+	vec3 cull_view; // Mesh space camera of the culled list.
+	float pad1;
 	vec4 planes[4]; // Mesh space side planes of the frustum, normals pointing out.
 }
 params;
-
-shared uint offset;
-shared uint culled_offset;
 
 float projected(vec4 sphere, float error) {
 	if (error <= 0.0) {
@@ -84,7 +73,7 @@ float projected(vec4 sphere, float error) {
 }
 
 void main() {
-	uint cluster = gl_WorkGroupID.y * params.groups_x + gl_WorkGroupID.x;
+	uint cluster = (gl_WorkGroupID.y * params.groups_x + gl_WorkGroupID.x) * 64 + gl_LocalInvocationIndex;
 	if (cluster >= params.cluster_count) {
 		return;
 	}
@@ -92,6 +81,7 @@ void main() {
 	if (projected(c.own_sphere, c.own_error) > params.threshold || projected(c.parent_sphere, c.parent_error) <= params.threshold) {
 		return;
 	}
+
 	bool visible = true;
 	if (bool(params.flags & FLAG_FRUSTUM)) {
 		for (int i = 0; i < 4; i++) {
@@ -108,20 +98,18 @@ void main() {
 		}
 	}
 
-	if (gl_LocalInvocationIndex == 0) {
-		offset = atomicAdd(draw_args.index_count, c.index_count);
-		culled_offset = visible ? atomicAdd(draw_args.culled_index_count, c.index_count) : 0;
+	DrawCommand draw;
+	draw.index_count = c.index_count;
+	draw.instance_count = 1;
+	draw.first_index = c.first_index;
+	draw.vertex_offset = 0;
+	draw.first_instance = 0;
+	uint culled_base = 0;
+	if (!bool(params.flags & FLAG_CULLED_ONLY)) {
+		draws.data[atomicAdd(draw_counts.draw_count, 1)] = draw;
+		culled_base = params.culled_base;
 	}
-	barrier();
-	uint base = offset;
-	uint culled_base = culled_offset;
-	for (uint i = gl_LocalInvocationIndex; i < c.index_count; i += 64) {
-		uint index = source_indices.data[c.first_index + i];
-		if (base + i < params.max_index_count) {
-			cut_indices.data[base + i] = index;
-		}
-		if (visible && culled_base + i < params.max_index_count) {
-			culled_indices.data[culled_base + i] = index;
-		}
+	if (visible) {
+		draws.data[culled_base + atomicAdd(draw_counts.culled_draw_count, 1)] = draw;
 	}
 }

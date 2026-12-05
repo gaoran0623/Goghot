@@ -548,10 +548,34 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		}
 
 		if (pipeline_valid) {
+			RID cluster_draws;
+			RID cluster_counts;
+			uint32_t cluster_draws_offset = 0;
+			uint32_t cluster_counts_offset = 0;
+			uint32_t cluster_max_draws = 0;
 			const bool cluster_draw = surf->uses_cluster_lod && mesh_surface == surf->surface && !emulate_point_size && !(surf->owner->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES));
 			if (cluster_draw) {
 				const ClusterLODCut &cut = surf->owner->cluster_cuts[surf->surface_index];
-				index_array_rd = p_params->cluster_culled ? cut.culled_index_array : cut.index_array;
+				index_array_rd = mesh_storage->mesh_surface_get_cluster_lod(mesh_surface)->index_array;
+				cluster_draws = cut.draw_buffer;
+				cluster_counts = cut.count_buffer;
+				cluster_max_draws = cut.cluster_count;
+				if (p_params->cluster_culled) {
+					cluster_draws_offset = cut.cluster_count * 5 * sizeof(uint32_t);
+					cluster_counts_offset = sizeof(uint32_t);
+				}
+				if (p_params->cluster_shadow_key) {
+					const uint64_t frame = RSG::rasterizer->get_frame_number();
+					for (const ClusterLODPassCut &pass_cut : cut.pass_cuts) {
+						if (pass_cut.key == p_params->cluster_shadow_key && pass_cut.last_frame == frame) { // Not used this frame: the surface is inside the frustum.
+							cluster_draws = pass_cut.draw_buffer;
+							cluster_counts = pass_cut.count_buffer;
+							cluster_draws_offset = 0;
+							cluster_counts_offset = sizeof(uint32_t);
+							break;
+						}
+					}
+				}
 			} else if (!emulate_point_size) {
 				index_array_rd = mesh_storage->mesh_surface_get_index_array(mesh_surface, element_info.lod_index);
 			} else {
@@ -622,7 +646,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				}
 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
 			} else if (cluster_draw) {
-				RD::get_singleton()->draw_list_draw_indirect(draw_list, true, surf->owner->cluster_cuts[surf->surface_index].args_buffer, p_params->cluster_culled ? 5 * sizeof(uint32_t) : 0, 1, 0);
+				RD::get_singleton()->draw_list_draw_indexed_indirect_count(draw_list, cluster_draws, cluster_draws_offset, cluster_counts, cluster_counts_offset, cluster_max_draws, 5 * sizeof(uint32_t));
 			} else if (indirect) {
 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
 			} else {
@@ -1238,17 +1262,54 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 	_cluster_lod_flush();
 }
 
+void RenderForwardClustered::_cluster_lod_pass_cut_free(ClusterLODPassCut &p_pass_cut) {
+	if (p_pass_cut.draw_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(p_pass_cut.draw_buffer); // Frees the uniform set too.
+	}
+	if (p_pass_cut.count_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(p_pass_cut.count_buffer);
+	}
+	p_pass_cut = ClusterLODPassCut();
+}
+
 void RenderForwardClustered::_cluster_lod_cut_free(ClusterLODCut &p_cut) {
-	if (p_cut.index_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(p_cut.index_buffer); // Frees the index array and uniform set too.
+	for (ClusterLODPassCut &pass_cut : p_cut.pass_cuts) {
+		_cluster_lod_pass_cut_free(pass_cut);
 	}
-	if (p_cut.culled_index_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(p_cut.culled_index_buffer);
+	if (p_cut.draw_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(p_cut.draw_buffer); // Frees the uniform set too.
 	}
-	if (p_cut.args_buffer.is_valid()) {
-		RD::get_singleton()->free_rid(p_cut.args_buffer);
+	if (p_cut.count_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(p_cut.count_buffer);
 	}
 	p_cut = ClusterLODCut();
+}
+
+void RenderForwardClustered::_cluster_lod_make_lists(RID p_clusters, uint32_t p_cluster_count, bool p_with_culled, RID &r_draws, RID &r_counts, RID &r_uniform_set) {
+	r_draws = RD::get_singleton()->storage_buffer_create(p_cluster_count * (p_with_culled ? 2 : 1) * 5 * sizeof(uint32_t), Span<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	const uint32_t zero[2] = { 0, 0 };
+	r_counts = RD::get_singleton()->storage_buffer_create(sizeof(zero), Span<uint8_t>(reinterpret_cast<const uint8_t *>(zero), sizeof(zero)), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	Vector<RD::Uniform> uniforms;
+	const RID buffers[3] = { p_clusters, r_draws, r_counts };
+	for (uint32_t i = 0; i < 3; i++) {
+		RD::Uniform u;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		u.binding = i;
+		u.append_id(buffers[i]);
+		uniforms.push_back(u);
+	}
+	r_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, cluster_lod.shader.version_get_shader(cluster_lod.shader_version, 0), 0);
+}
+
+void RenderForwardClustered::_cluster_lod_side_planes(const Projection &p_projection, const Transform3D &p_camera, const Transform3D &p_instance, Plane r_planes[4]) {
+	const Vector<Plane> world_planes = p_projection.get_projection_planes(p_camera);
+	for (int i = 0; i < 4; i++) {
+		// Side planes (left, top, right, bottom). For a perspective camera nothing behind it passes them either;
+		// for an orthographic shadow camera, casters between the light and the near plane stay.
+		Plane p = p_instance.xform_inv(world_planes[Projection::PLANE_LEFT + i]);
+		p.normalize();
+		r_planes[i] = p;
+	}
 }
 
 void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardClustered *p_instance, uint32_t p_surface_index, const RenderDataRD *p_render_data, bool p_camera_pass) {
@@ -1257,25 +1318,95 @@ void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardCluster
 	// Same rule as mesh LODs: error * scale / distance against the screen threshold. In mesh space the scale cancels out.
 	const Vector3 view = to_mesh.xform(p_render_data->scene_data->main_cam_transform.origin);
 	const float threshold = p_render_data->scene_data->screen_mesh_lod_threshold * p_render_data->scene_data->lod_distance_multiplier / MAX(p_instance->lod_bias, 0.0001f);
-	bool changed = cut.view != view || cut.threshold != threshold;
+	// Skinned meshes move away from their bounds.
+	const bool can_cull = cut.allow_frustum && p_instance->mesh_instance.is_null();
+
+	// Clusters whose parent error is at most threshold * (distance to the nearest sphere) are never chosen;
+	// they come last in the list. Skinned meshes may move outside the box, so they test all.
+	uint32_t test_count = cut.cluster_count;
+	if (p_instance->mesh_instance.is_null()) {
+		const Vector3 nearest = view.clamp(cut.sphere_bounds.position, cut.sphere_bounds.position + cut.sphere_bounds.size);
+		const float limit = threshold * view.distance_to(nearest);
+		if (limit > 0.0) {
+			uint32_t lo = 0;
+			uint32_t hi = cut.cluster_count;
+			const float *errors = cut.parent_errors.ptr();
+			while (lo < hi) {
+				const uint32_t mid = (lo + hi) / 2;
+				if (errors[mid] > limit) {
+					lo = mid + 1;
+				} else {
+					hi = mid;
+				}
+			}
+			test_count = lo;
+		}
+	}
+
+	bool shadow_culled = cluster_lod.shadow_pass_key != 0 && can_cull;
+	Plane shadow_planes[4];
+	if (shadow_culled) {
+		// Nothing to cull when the whole surface is inside the pass's frustum: it draws the full cut.
+		_cluster_lod_side_planes(p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_instance->transform, shadow_planes);
+		bool inside = true;
+		for (int i = 0; i < 4 && inside; i++) {
+			const Vector3 &n = shadow_planes[i].normal;
+			const AABB &box = cut.sphere_bounds;
+			const Vector3 far_corner(n.x > 0 ? box.position.x + box.size.x : box.position.x, n.y > 0 ? box.position.y + box.size.y : box.position.y, n.z > 0 ? box.position.z + box.size.z : box.position.z);
+			inside = shadow_planes[i].distance_to(far_corner) <= 0.0;
+		}
+		shadow_culled = !inside;
+	}
+
+	if (shadow_culled) {
+		// Shadow pass: a cut culled to this pass's frustum, kept per pass.
+		const uint64_t frame = RSG::rasterizer->get_frame_number();
+		int index = -1;
+		for (uint32_t i = 0; i < cut.pass_cuts.size(); i++) {
+			if (cut.pass_cuts[i].key == cluster_lod.shadow_pass_key) {
+				index = i;
+			} else if (cut.pass_cuts[i].last_frame + 120 < frame) {
+				_cluster_lod_pass_cut_free(cut.pass_cuts[i]); // Unused for a while (light gone or moved in the atlas).
+				cut.pass_cuts.remove_at_unordered(i);
+				i--;
+			}
+		}
+		if (index == -1) {
+			ClusterLODPassCut pass_cut;
+			pass_cut.key = cluster_lod.shadow_pass_key;
+			_cluster_lod_make_lists(cut.source, cut.cluster_count, false, pass_cut.draw_buffer, pass_cut.count_buffer, pass_cut.uniform_set);
+			cut.pass_cuts.push_back(pass_cut);
+			index = cut.pass_cuts.size() - 1;
+		}
+		ClusterLODPassCut &pass_cut = cut.pass_cuts[index];
+		pass_cut.last_frame = frame;
+		const Plane *planes = shadow_planes;
+		if (pass_cut.view == view && pass_cut.threshold == threshold && pass_cut.test_count == test_count && planes[0] == pass_cut.planes[0] && planes[1] == pass_cut.planes[1] && planes[2] == pass_cut.planes[2] && planes[3] == pass_cut.planes[3]) {
+			return;
+		}
+		pass_cut.view = view;
+		pass_cut.threshold = threshold;
+		pass_cut.test_count = test_count;
+		for (int i = 0; i < 4; i++) {
+			pass_cut.planes[i] = planes[i];
+		}
+		cluster_lod.pending.push_back({ &cut, index });
+		return;
+	}
+
+	bool changed = cut.view != view || cut.threshold != threshold || cut.test_count != test_count;
 
 	if (p_camera_pass) {
-		// Culled cut for this render's camera. Skinned meshes move away from their bounds; several views share one cut.
+		// Culled cut for this render's camera; several views share one cut, so they are not culled.
 		uint32_t flags = 0;
 		Plane planes[4];
 		Vector3 cull_view;
-		if (cut.allow_frustum && p_instance->mesh_instance.is_null() && p_render_data->scene_data->view_count == 1) {
+		if (can_cull && p_render_data->scene_data->view_count == 1) {
 			flags = 1;
 			if (cut.allow_cone) {
 				flags |= 2;
 			}
-			const Vector<Plane> world_planes = p_render_data->scene_data->cam_projection.get_projection_planes(p_render_data->scene_data->cam_transform);
-			for (int i = 0; i < 4; i++) {
-				// Side planes (left, top, right, bottom); with them, nothing behind the camera passes either.
-				Plane p = p_instance->transform.xform_inv(world_planes[Projection::PLANE_LEFT + i]);
-				p.normalize();
-				planes[i] = p;
-			}
+			_cluster_lod_side_planes(p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_instance->transform, planes);
 			cull_view = to_mesh.xform(p_render_data->scene_data->cam_transform.origin);
 		}
 		if (flags != cut.cull_flags || cull_view != cut.cull_view || (flags && (planes[0] != cut.planes[0] || planes[1] != cut.planes[1] || planes[2] != cut.planes[2] || planes[3] != cut.planes[3]))) {
@@ -1291,18 +1422,19 @@ void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardCluster
 	if (!changed) {
 		return; // The cuts on the GPU are still right.
 	}
-	cluster_lod.pending.push_back(&cut);
+	cluster_lod.pending.push_back({ &cut, -1 });
 	cut.view = view;
 	cut.threshold = threshold;
+	cut.test_count = test_count;
 }
 
 void RenderForwardClustered::_cluster_lod_flush() {
 	if (cluster_lod.pending.is_empty()) {
 		return;
 	}
-	const uint32_t args[10] = { 0, 1, 0, 0, 0, 0, 1, 0, 0, 0 };
-	for (ClusterLODCut *cut : cluster_lod.pending) {
-		RD::get_singleton()->buffer_update(cut->args_buffer, 0, sizeof(args), args);
+	const uint32_t zero[2] = { 0, 0 };
+	for (const ClusterLOD::Pending &p : cluster_lod.pending) {
+		RD::get_singleton()->buffer_update(p.pass < 0 ? p.cut->count_buffer : p.cut->pass_cuts[p.pass].count_buffer, 0, sizeof(zero), zero);
 	}
 
 	struct PushConstant {
@@ -1310,7 +1442,7 @@ void RenderForwardClustered::_cluster_lod_flush() {
 		float threshold;
 		uint32_t cluster_count;
 		uint32_t groups_x;
-		uint32_t max_index_count;
+		uint32_t culled_base;
 		uint32_t flags;
 		float cull_view[3];
 		float pad;
@@ -1319,29 +1451,35 @@ void RenderForwardClustered::_cluster_lod_flush() {
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, cluster_lod.pipeline);
-	for (ClusterLODCut *cut : cluster_lod.pending) {
+	for (const ClusterLOD::Pending &p : cluster_lod.pending) {
+		const ClusterLODCut *cut = p.cut;
+		const ClusterLODPassCut *pass_cut = p.pass < 0 ? nullptr : &cut->pass_cuts[p.pass];
+		const Vector3 view = pass_cut ? pass_cut->view : cut->view;
+		const Plane *planes = pass_cut ? pass_cut->planes : cut->planes;
 		PushConstant pc;
-		pc.view[0] = cut->view.x;
-		pc.view[1] = cut->view.y;
-		pc.view[2] = cut->view.z;
-		pc.threshold = cut->threshold;
-		pc.cluster_count = cut->cluster_count;
-		pc.groups_x = MIN(cut->cluster_count, 65535u);
-		pc.max_index_count = cut->max_index_count;
-		pc.flags = cut->cull_flags;
+		pc.view[0] = view.x;
+		pc.view[1] = view.y;
+		pc.view[2] = view.z;
+		pc.threshold = pass_cut ? pass_cut->threshold : cut->threshold;
+		const uint32_t test_count = pass_cut ? pass_cut->test_count : cut->test_count;
+		pc.cluster_count = test_count;
+		const uint32_t groups = MAX((test_count + 63) / 64, 1u);
+		pc.groups_x = MIN(groups, 65535u);
+		pc.culled_base = cut->cluster_count;
+		pc.flags = pass_cut ? (1 | 4) : cut->cull_flags; // Shadow passes: frustum only.
 		pc.cull_view[0] = cut->cull_view.x;
 		pc.cull_view[1] = cut->cull_view.y;
 		pc.cull_view[2] = cut->cull_view.z;
 		pc.pad = 0;
 		for (int i = 0; i < 4; i++) {
-			pc.planes[i][0] = cut->planes[i].normal.x;
-			pc.planes[i][1] = cut->planes[i].normal.y;
-			pc.planes[i][2] = cut->planes[i].normal.z;
-			pc.planes[i][3] = cut->planes[i].d;
+			pc.planes[i][0] = planes[i].normal.x;
+			pc.planes[i][1] = planes[i].normal.y;
+			pc.planes[i][2] = planes[i].normal.z;
+			pc.planes[i][3] = planes[i].d;
 		}
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, cut->uniform_set, 0);
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, pass_cut ? pass_cut->uniform_set : cut->uniform_set, 0);
 		RD::get_singleton()->compute_list_set_push_constant(compute_list, &pc, sizeof(pc));
-		RD::get_singleton()->compute_list_dispatch(compute_list, pc.groups_x, (cut->cluster_count + pc.groups_x - 1) / pc.groups_x, 1);
+		RD::get_singleton()->compute_list_dispatch(compute_list, pc.groups_x, (groups + pc.groups_x - 1) / pc.groups_x, 1);
 	}
 	RD::get_singleton()->compute_list_end();
 	cluster_lod.pending.clear();
@@ -3092,8 +3230,21 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 
 	PassMode pass_mode = p_use_dp ? PASS_MODE_SHADOW_DP : PASS_MODE_SHADOW;
 
+	// Cluster LOD cuts culled to this pass, kept per shadow atlas region (dual paraboloid is not a frustum).
+	uint32_t cluster_key = 0;
+	if (!p_use_dp) {
+		cluster_key = hash_murmur3_one_64(p_framebuffer.get_id());
+		cluster_key = hash_murmur3_one_32(p_rect.position.x, cluster_key);
+		cluster_key = hash_murmur3_one_32(p_rect.position.y, cluster_key);
+		cluster_key = hash_murmur3_one_32(p_rect.size.x, cluster_key);
+		cluster_key = hash_fmix32(hash_murmur3_one_32(p_rect.size.y, cluster_key));
+		cluster_key = MAX(cluster_key, 1u);
+	}
+	cluster_lod.shadow_pass_key = cluster_key;
+
 	uint32_t render_list_from = render_list[RENDER_LIST_SECONDARY].elements.size();
 	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true);
+	cluster_lod.shadow_pass_key = 0;
 	uint32_t render_list_size = render_list[RENDER_LIST_SECONDARY].elements.size() - render_list_from;
 	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
 	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);
@@ -3123,6 +3274,7 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 		shadow_pass.rect = p_rect;
 
 		shadow_pass.uniform_buffer_index = uniform_buffer_index;
+		shadow_pass.cluster_key = cluster_key;
 
 		scene_state.shadow_passes.push_back(shadow_pass);
 	}
@@ -3149,6 +3301,7 @@ void RenderForwardClustered::_render_shadow_end() {
 
 	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {
 		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
+		render_list_parameters.cluster_shadow_key = shadow_pass.cluster_key;
 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
 	}
 
@@ -4539,23 +4692,9 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 			_cluster_lod_cut_free(cut);
 			cut.source = cluster->cluster_buffer;
 			cut.cluster_count = cluster->cluster_count;
-			cut.max_index_count = cluster->max_cut_index_count;
-			cut.index_buffer = RD::get_singleton()->index_buffer_create(cut.max_index_count, RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(), false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
-			cut.index_array = RD::get_singleton()->index_array_create(cut.index_buffer, 0, cut.max_index_count);
-			cut.culled_index_buffer = RD::get_singleton()->index_buffer_create(cut.max_index_count, RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(), false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
-			cut.culled_index_array = RD::get_singleton()->index_array_create(cut.culled_index_buffer, 0, cut.max_index_count);
-			const uint32_t args[10] = { 0, 1, 0, 0, 0, 0, 1, 0, 0, 0 };
-			cut.args_buffer = RD::get_singleton()->storage_buffer_create(sizeof(args), Span<uint8_t>(reinterpret_cast<const uint8_t *>(args), sizeof(args)), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
-			Vector<RD::Uniform> uniforms;
-			const RID buffers[5] = { cluster->cluster_buffer, cluster->index_buffer, cut.index_buffer, cut.args_buffer, cut.culled_index_buffer };
-			for (uint32_t i = 0; i < 5; i++) {
-				RD::Uniform u;
-				u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-				u.binding = i;
-				u.append_id(buffers[i]);
-				uniforms.push_back(u);
-			}
-			cut.uniform_set = RD::get_singleton()->uniform_set_create(uniforms, cluster_lod.shader.version_get_shader(cluster_lod.shader_version, 0), 0);
+			cut.parent_errors = cluster->parent_errors;
+			cut.sphere_bounds = cluster->sphere_bounds;
+			_cluster_lod_make_lists(cut.source, cut.cluster_count, true, cut.draw_buffer, cut.count_buffer, cut.uniform_set);
 			cut.threshold = -1.0;
 		}
 		// Culling needs the mesh's own positions and, for back faces, single-sided drawing.

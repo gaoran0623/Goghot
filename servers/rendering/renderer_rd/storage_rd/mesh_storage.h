@@ -129,9 +129,11 @@ private:
 			// Cluster LOD hierarchy: the renderer draws a per-instance cut of it (computed on the GPU).
 			struct ClusterLOD {
 				uint32_t cluster_count = 0;
-				uint32_t max_cut_index_count = 0; // Index count of the finest level; no cut is larger.
-				RID index_buffer; // Storage: indices of all clusters.
+				RID index_buffer; // Indices of all clusters; each drawn cluster is an indirect draw of its range.
+				RID index_array;
 				RID cluster_buffer; // Storage: per cluster own sphere, parent sphere, normal cone, (own error, parent error, first index, index count).
+				Vector<float> parent_errors; // Of the clusters in the cluster buffer's order (descending).
+				AABB sphere_bounds; // Encloses all cluster spheres: no sphere is nearer to a view than this box.
 				Vector<int32_t> info; // As given, to return the surface (indices are read back from the GPU).
 				Vector<float> bounds;
 			};
@@ -477,6 +479,9 @@ public:
 	}
 
 	_FORCE_INLINE_ const Mesh::Surface::ClusterLOD *mesh_surface_get_cluster_lod(void *p_surface) const {
+		if (!RD::get_singleton()->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT)) {
+			return nullptr; // Drawn with an indirect count; without it, the surface's own indices.
+		}
 		return reinterpret_cast<Mesh::Surface *>(p_surface)->cluster_lod;
 	}
 

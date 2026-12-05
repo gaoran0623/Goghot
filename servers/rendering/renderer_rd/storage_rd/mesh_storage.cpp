@@ -30,6 +30,8 @@
 
 #include "mesh_storage.h"
 
+#include "core/templates/sort_array.h"
+
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -702,12 +704,41 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 		float *c = reinterpret_cast<float *>(clusters.ptrw());
 		const int32_t *info = p_cluster_info.ptr();
 		const float *b = p_cluster_bounds.ptr();
-		uint32_t finest = 0;
+
+		// Coarsest first (by parent error, descending): for a view, clusters whose parent error is below
+		// threshold * nearest distance can never be chosen, so only a prefix of the list is tested.
+		struct ParentErrorGreater {
+			const float *bounds;
+			bool operator()(int a, int b) const { return bounds[a * 16 + 9] > bounds[b * 16 + 9]; }
+		};
+		LocalVector<int> order;
+		order.resize(cluster_count);
 		for (int i = 0; i < cluster_count; i++) {
+			order[i] = i;
+		}
+		SortArray<int, ParentErrorGreater> sorter;
+		sorter.compare.bounds = b;
+		sorter.sort(order.ptr(), cluster_count);
+		Vector<float> parent_errors;
+		parent_errors.resize(cluster_count);
+		AABB sphere_bounds; // Encloses every cluster's own and parent sphere.
+
+		for (int j = 0; j < cluster_count; j++) {
+			const int i = order[j];
+			parent_errors.write[j] = b[i * 16 + 9];
 			const int32_t *ci = info + i * 4;
 			const float *cb = b + i * 16;
+			for (int k = 0; k < 2; k++) {
+				const float *sphere = cb + k * 5;
+				const AABB box(Vector3(sphere[0], sphere[1], sphere[2]) - Vector3(sphere[3], sphere[3], sphere[3]), Vector3(sphere[3], sphere[3], sphere[3]) * 2.0);
+				if (j == 0 && k == 0) {
+					sphere_bounds = box;
+				} else {
+					sphere_bounds.merge_with(box);
+				}
+			}
 			ERR_FAIL_COND(ci[0] < 0 || ci[1] < 0 || ci[0] + ci[1] > p_indices.size());
-			float *o = c + i * 16;
+			float *o = c + j * 16;
 			o[0] = cb[0];
 			o[1] = cb[1];
 			o[2] = cb[2];
@@ -725,9 +756,6 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 			o[13] = cb[9];
 			memcpy(&o[14], &ci[0], sizeof(int32_t));
 			memcpy(&o[15], &ci[1], sizeof(int32_t));
-			if (ci[2] == 0) {
-				finest += ci[1];
-			}
 		}
 		for (int i = 0; i < p_indices.size(); i++) {
 			ERR_FAIL_COND_MSG((uint32_t)p_indices[i] >= s.vertex_count, "Cluster LOD index out of the surface's vertices.");
@@ -735,9 +763,11 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 
 		s.cluster_lod = memnew(Mesh::Surface::ClusterLOD);
 		s.cluster_lod->cluster_count = cluster_count;
-		s.cluster_lod->max_cut_index_count = finest;
-		s.cluster_lod->index_buffer = RD::get_singleton()->storage_buffer_create(p_indices.size() * sizeof(int32_t), Span<uint8_t>(reinterpret_cast<const uint8_t *>(p_indices.ptr()), p_indices.size() * sizeof(int32_t)));
+		s.cluster_lod->index_buffer = RD::get_singleton()->index_buffer_create(p_indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(reinterpret_cast<const uint8_t *>(p_indices.ptr()), p_indices.size() * sizeof(int32_t)));
+		s.cluster_lod->index_array = RD::get_singleton()->index_array_create(s.cluster_lod->index_buffer, 0, p_indices.size());
 		s.cluster_lod->cluster_buffer = RD::get_singleton()->storage_buffer_create(clusters.size(), clusters);
+		s.cluster_lod->parent_errors = parent_errors;
+		s.cluster_lod->sphere_bounds = sphere_bounds;
 		s.cluster_lod->info = p_cluster_info;
 		s.cluster_lod->bounds = p_cluster_bounds;
 	}

@@ -180,21 +180,34 @@ private:
 	RID _setup_sdfgi_render_pass_uniform_set(RID p_albedo_texture, RID p_emission_texture, RID p_emission_aniso_texture, RID p_geom_facing_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index);
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas = false);
 
-	// Cluster LOD: per instance and surface, a cut of the surface's cluster hierarchy, picked on the GPU
-	// for the main camera and drawn indirectly by every pass (shadows included).
-	struct ClusterLODCut {
-		RID source; // Cluster buffer of the mesh surface the buffers below were made for.
-		RID index_buffer;
-		RID index_array;
-		RID args_buffer; // Draw arguments of the cut, then of the culled cut.
-		RID culled_index_buffer; // Clusters of the cut inside the camera frustum and not facing away (camera passes).
-		RID culled_index_array;
+	// Cluster LOD: per instance and surface, a cut of the surface's cluster hierarchy picked on the GPU for
+	// the main camera, as a list of indirect draws (one per cluster) drawn by every pass. Camera passes draw
+	// a second list culled to the camera; shadow passes a list culled to their own frustum.
+	struct ClusterLODPassCut {
+		uint32_t key = 0; // Shadow atlas region.
+		uint64_t last_frame = 0;
+		RID draw_buffer; // Draw commands (only the culled list is written).
+		RID count_buffer; // Draw counts: all, culled.
 		RID uniform_set;
-		uint32_t cluster_count = 0;
-		uint32_t max_index_count = 0;
 		Vector3 view;
 		float threshold = -1.0;
-		// Culling of the culled cut: the camera of the last render that drew the instance.
+		uint32_t test_count = 0;
+		Plane planes[4];
+	};
+
+	struct ClusterLODCut {
+		RID source; // Cluster buffer of the mesh surface the buffers below were made for.
+		Vector<float> parent_errors; // Of the surface's clusters, descending.
+		AABB sphere_bounds;
+		uint32_t test_count = 0; // Clusters that can be chosen for the view (a prefix).
+		LocalVector<ClusterLODPassCut> pass_cuts;
+		RID draw_buffer; // Draw commands of the cut, then of the camera-culled cut (cluster_count each).
+		RID count_buffer; // Draw counts: all, culled.
+		RID uniform_set;
+		uint32_t cluster_count = 0;
+		Vector3 view;
+		float threshold = -1.0;
+		// Culling of the culled list: the camera of the last render that drew the instance.
 		bool allow_frustum = true; // No material moves vertices, no skinning.
 		bool allow_cone = true; // Also only back faces culled.
 		uint32_t cull_flags = 0;
@@ -206,13 +219,21 @@ private:
 		ClusterLodCutShaderRD shader;
 		RID shader_version;
 		RID pipeline;
-		LocalVector<ClusterLODCut *> pending;
+		struct Pending {
+			ClusterLODCut *cut = nullptr;
+			int pass = -1; // Index in pass_cuts, -1: the cut and the camera-culled cut.
+		};
+		LocalVector<Pending> pending;
+		uint32_t shadow_pass_key = 0; // Set while filling a shadow pass that can be culled.
 	} cluster_lod;
 
 	class GeometryInstanceForwardClustered;
 	void _cluster_lod_cut_free(ClusterLODCut &p_cut);
 	void _cluster_lod_request(GeometryInstanceForwardClustered *p_instance, uint32_t p_surface_index, const RenderDataRD *p_render_data, bool p_camera_pass);
 	void _cluster_lod_flush();
+	void _cluster_lod_pass_cut_free(ClusterLODPassCut &p_pass_cut);
+	void _cluster_lod_make_lists(RID p_clusters, uint32_t p_cluster_count, bool p_with_culled, RID &r_draws, RID &r_counts, RID &r_uniform_set);
+	static void _cluster_lod_side_planes(const Projection &p_projection, const Transform3D &p_camera, const Transform3D &p_instance, Plane r_planes[4]);
 
 	struct BestFitNormal {
 		BestFitNormalShaderRD shader;
@@ -275,6 +296,7 @@ private:
 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
 		bool use_material_feedback = false;
 		bool cluster_culled = false; // Camera pass: draw cluster LOD cuts culled to the camera.
+		uint32_t cluster_shadow_key = 0; // Shadow pass: draw cluster LOD cuts culled to this pass, where there is one.
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -488,6 +510,7 @@ private:
 			bool flip_cull;
 
 			uint32_t uniform_buffer_index;
+			uint32_t cluster_key;
 		};
 
 		LocalVector<ShadowPass> shadow_passes;
