@@ -34,6 +34,8 @@
   17. Forward+ 画 cluster LOD 切面：`RenderingServer.mesh_surface_set_cluster_lod`；每个实例×表面用 compute（每线程一个 cluster，cluster 按父误差降序、只测可能被选中的前缀）按主相机选切面，每个选中 cluster 写一条间接绘制命令，带计数的 MDI 画；相机 pass 画视锥 + 法线锥剔除后的列表，阴影 pass 画按各自视锥剔除的列表（按阴影图集区域缓存，表面整个在视锥内就画完整列表）；相机在网格空间不动就不重算；SurfaceData 带层级数据，ArrayMesh 存盘/加载保留（dummy、GLES3 也保留）。MultiMesh/粒子走原路径，Mobile/Compatibility 和不支持补丁 18 的设备不画（虚拟几何步骤 2；2026-12-05）
   18. RenderingDevice 带计数缓冲的索引间接绘制 `draw_list_draw_indexed_indirect_count`（渲染图记录；Vulkan 开 VK_KHR_draw_indirect_count，`SUPPORTS_DRAW_INDIRECT_COUNT`，不暴露给脚本；2026-12-05）
   19. cluster LOD 表面延迟光照：只用标准光照模型的不透明 cluster LOD 表面在深度预 pass 后用材质自己的 shader 写 G-buffer（`MODE_VB_GBUFFER`），分类 pass 把实例号写进材质深度，不透明 pass 后每实例一个全屏三角形（EQUAL 深度测试 + 屏幕包围矩形裁剪）跑材质颜色 pass 的 `MODE_VB_LIGHTING` 变体做光照；项目设置 `rendering/mesh_lod/cluster_lod/deferred_lighting`（默认开）；MSAA、多视图、VoxelGI、单独运动矢量 pass、调试绘制、反射探针走原路径（虚拟几何步骤 3 第 1 轮；2026-12-05）
+  20. cluster LOD 可见性缓冲：项目设置 `rendering/mesh_lod/cluster_lod/visibility_buffer`（默认关）；开了以后，延迟光照表面只光栅深度 + 实例/三角形 ID（RG32UI；cluster 绘制的 first_instance 带三角形基址），法线粗糙度缓冲写插值顶点法线 + 上一帧重投影的粗糙度，光照 pass 按 2×2 块内的不同三角形从存储缓冲取顶点、跑材质 vertex()/fragment()，光照只做一次；cluster LOD 表面的顶点/属性/索引缓冲带存储用途 + 顶点格式 UBO；顶点代码用到仅顶点阶段的全局量、自定义属性、discard、非局部顶点空间的材质走原路径（虚拟几何步骤 3 第 2 轮；2026-12-05）
+  21. 渲染图：缓冲从一种读用途换到另一种读用途时，屏障源访问不带读位（原来带顶点属性读等位而源阶段没有对应阶段，Vulkan 验证报错；上游问题，2026-12-05）
 - **主体全部放在 GDExtension**（仓库根目录 `goghot/`）：探针、追踪、缓存、降噪、曝光。
 - 编辑器工具是 GDScript 插件 `goghot/plugin/`（装到项目的 `addons/goghot/`，和 GDExtension 同目录）：检查器里"Bake Impostor"按钮一键烘焙八面体 impostor（远景植被 LOD，不属于 GI；2026-11-28 用户要求）；模型导入面板勾 goghot/impostor 即导入时自动烘焙（模型旁的 `<模型>_impostor/` 文件夹是开关，编辑器启动时补导入）；卡片为轮廓条带（2026-11-29）
 - commit 前缀：引擎补丁用 `[engine]`，扩展用 `[goghot]`，二者不混在同一个 commit。
@@ -86,7 +88,7 @@
      - 可做的后续：所有实例的切面合并成一次派发（去掉每实例固定开销；没有 Godot LOD 的网格才用得上）
    - 步骤 3：可见性缓冲 + 按材质着色（设计见 `goghot/docs/visibility_buffer_design.md`）
      - 第 1 轮（已完成，引擎补丁 19）：G-buffer 延迟光照，光照每像素只做一次（材质仍按 2×2 块重复）。小三角形多、灯光/特效多时近处约快 10–20%；光照便宜时有约 0.02 ms 固定开销
-     - 第 2 轮：真可见性缓冲（只光栅 ID，着色 pass 取顶点、块内按三角形循环跑材质），省 G-buffer 带宽，为软件光栅铺路
+     - 第 2 轮（已完成，引擎补丁 20，默认关）：真可见性缓冲（只光栅 ID，光照 pass 取顶点、块内按三角形循环跑材质）。画面和 Forward+ 一致；比第 1 轮慢（光照 pass 里每像素取三角形 + 解码，光照 shader 寄存器多、藏不住读取延迟），省 G-buffer 显存。留作软件光栅的基础
    - 步骤 4：GI 光追直接用 DAG 的粗级做 BLAS；阴影用更粗的级
    - 暂不做：软件光栅（小三角形）、流式加载（桌面游戏优先级低）
    - 参考：UE5 Nanite（SIGGRAPH 2021 "A Deep Dive into Nanite"）、meshoptimizer 的 clusterlod 示例、ericflo/webgpu-virtual-mesh（WebGPU 实现：cluster DAG、法线锥剔除、HZB、可见性缓冲；许可证未确认，只参考思路）
