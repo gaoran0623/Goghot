@@ -131,7 +131,7 @@ private:
 				uint32_t cluster_count = 0;
 				uint32_t max_cut_index_count = 0; // Index count of the finest level; no cut is larger.
 				RID index_buffer; // Storage: indices of all clusters.
-				RID cluster_buffer; // Storage: per cluster own sphere, parent sphere, (own error, parent error, first index, index count).
+				RID cluster_buffer; // Storage: per cluster own sphere, parent sphere, normal cone, (own error, parent error, first index, index count).
 				Vector<int32_t> info; // As given, to return the surface (indices are read back from the GPU).
 				Vector<float> bounds;
 			};

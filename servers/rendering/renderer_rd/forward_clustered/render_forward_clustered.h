@@ -186,12 +186,20 @@ private:
 		RID source; // Cluster buffer of the mesh surface the buffers below were made for.
 		RID index_buffer;
 		RID index_array;
-		RID args_buffer;
+		RID args_buffer; // Draw arguments of the cut, then of the culled cut.
+		RID culled_index_buffer; // Clusters of the cut inside the camera frustum and not facing away (camera passes).
+		RID culled_index_array;
 		RID uniform_set;
 		uint32_t cluster_count = 0;
 		uint32_t max_index_count = 0;
 		Vector3 view;
 		float threshold = -1.0;
+		// Culling of the culled cut: the camera of the last render that drew the instance.
+		bool allow_frustum = true; // No material moves vertices, no skinning.
+		bool allow_cone = true; // Also only back faces culled.
+		uint32_t cull_flags = 0;
+		Vector3 cull_view;
+		Plane planes[4];
 	};
 
 	struct ClusterLOD {
@@ -203,7 +211,7 @@ private:
 
 	class GeometryInstanceForwardClustered;
 	void _cluster_lod_cut_free(ClusterLODCut &p_cut);
-	void _cluster_lod_request(GeometryInstanceForwardClustered *p_instance, uint32_t p_surface_index, const RenderDataRD *p_render_data);
+	void _cluster_lod_request(GeometryInstanceForwardClustered *p_instance, uint32_t p_surface_index, const RenderDataRD *p_render_data, bool p_camera_pass);
 	void _cluster_lod_flush();
 
 	struct BestFitNormal {
@@ -266,6 +274,7 @@ private:
 		bool use_directional_soft_shadow = false;
 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
 		bool use_material_feedback = false;
+		bool cluster_culled = false; // Camera pass: draw cluster LOD cuts culled to the camera.
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
 			elements = p_elements;

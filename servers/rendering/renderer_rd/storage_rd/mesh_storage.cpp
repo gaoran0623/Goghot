@@ -696,9 +696,9 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 		ERR_FAIL_COND_MSG(s.primitive != RSE::PRIMITIVE_TRIANGLES, "Cluster LOD needs a triangle surface.");
 		ERR_FAIL_COND(p_cluster_info.size() != cluster_count * 4 || p_cluster_bounds.size() != cluster_count * 16 || p_indices.is_empty());
 
-		// Per cluster 12 values: own sphere, parent sphere, own error, parent error, first index, index count.
+		// Per cluster 16 values: own sphere, parent sphere, normal cone (axis, cutoff), own error, parent error, first index, index count.
 		Vector<uint8_t> clusters;
-		clusters.resize(cluster_count * 12 * sizeof(float));
+		clusters.resize(cluster_count * 16 * sizeof(float));
 		float *c = reinterpret_cast<float *>(clusters.ptrw());
 		const int32_t *info = p_cluster_info.ptr();
 		const float *b = p_cluster_bounds.ptr();
@@ -707,7 +707,7 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 			const int32_t *ci = info + i * 4;
 			const float *cb = b + i * 16;
 			ERR_FAIL_COND(ci[0] < 0 || ci[1] < 0 || ci[0] + ci[1] > p_indices.size());
-			float *o = c + i * 12;
+			float *o = c + i * 16;
 			o[0] = cb[0];
 			o[1] = cb[1];
 			o[2] = cb[2];
@@ -716,10 +716,15 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 			o[5] = cb[6];
 			o[6] = cb[7];
 			o[7] = cb[8];
-			o[8] = cb[4];
-			o[9] = cb[9];
-			memcpy(&o[10], &ci[0], sizeof(int32_t));
-			memcpy(&o[11], &ci[1], sizeof(int32_t));
+			// Godot's front faces are clockwise, the cone was computed from counter-clockwise normals.
+			o[8] = -cb[10];
+			o[9] = -cb[11];
+			o[10] = -cb[12];
+			o[11] = cb[13];
+			o[12] = cb[4];
+			o[13] = cb[9];
+			memcpy(&o[14], &ci[0], sizeof(int32_t));
+			memcpy(&o[15], &ci[1], sizeof(int32_t));
 			if (ci[2] == 0) {
 				finest += ci[1];
 			}
