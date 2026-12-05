@@ -34,6 +34,7 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "scene/resources/mesh.h"
+#include "servers/rendering/rendering_server.h"
 
 #include <thirdparty/meshoptimizer/meshoptimizer.h>
 
@@ -501,6 +502,7 @@ void MeshClusterLOD::_bind_methods() {
 	ClassDB::bind_static_method("MeshClusterLOD", D_METHOD("build", "mesh", "surface", "max_triangles"), &MeshClusterLOD::build, DEFVAL(128));
 	ClassDB::bind_method(D_METHOD("get_cut", "view_position", "threshold"), &MeshClusterLOD::get_cut);
 	ClassDB::bind_method(D_METHOD("get_cluster_count"), &MeshClusterLOD::get_cluster_count);
+	ClassDB::bind_method(D_METHOD("apply", "mesh"), &MeshClusterLOD::apply);
 	ClassDB::bind_method(D_METHOD("get_level_triangle_count", "level"), &MeshClusterLOD::get_level_triangle_count);
 	ClassDB::bind_static_method("MeshClusterLOD", D_METHOD("count_open_edges", "vertices", "indices"), &MeshClusterLOD::count_open_edges);
 
@@ -523,4 +525,10 @@ void MeshClusterLOD::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::PACKED_INT32_ARRAY, "indices", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR), "set_indices", "get_indices");
 	ADD_PROPERTY(PropertyInfo(Variant::PACKED_INT32_ARRAY, "cluster_info", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR), "set_cluster_info", "get_cluster_info");
 	ADD_PROPERTY(PropertyInfo(Variant::PACKED_FLOAT32_ARRAY, "cluster_bounds", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR), "set_cluster_bounds", "get_cluster_bounds");
+}
+
+void MeshClusterLOD::apply(const Ref<Mesh> &p_mesh) const {
+	ERR_FAIL_COND(p_mesh.is_null());
+	ERR_FAIL_INDEX(surface, p_mesh->get_surface_count());
+	RS::get_singleton()->mesh_surface_set_cluster_lod(p_mesh->get_rid(), surface, indices, cluster_info, cluster_bounds);
 }

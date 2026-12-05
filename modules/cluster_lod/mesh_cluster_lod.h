@@ -75,6 +75,8 @@ public:
 	// about the size of the allowed error in radians).
 	PackedInt32Array get_cut(const Vector3 &p_view_position, float p_threshold) const;
 	int get_cluster_count() const;
+	// Hands the hierarchy to the renderer for the mesh's surface (Forward+ then draws a per-instance cut).
+	void apply(const Ref<Mesh> &p_mesh) const;
 	int get_level_triangle_count(int p_level) const;
 
 	// Edges used by exactly one triangle, vertices at the same position counted as one (crack check).

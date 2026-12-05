@@ -34,12 +34,32 @@
 
 #include "core/object/class_db.h"
 
+#ifdef TOOLS_ENABLED
+#include "editor/cluster_lod_import_plugin.h"
+#endif
+
+#ifdef TOOLS_ENABLED
+static Ref<ClusterLODImportPlugin> import_plugin;
+#endif
+
 void initialize_cluster_lod_module(ModuleInitializationLevel p_level) {
-	if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
-		return;
+	if (p_level == MODULE_INITIALIZATION_LEVEL_SCENE) {
+		GDREGISTER_CLASS(MeshClusterLOD);
 	}
-	GDREGISTER_CLASS(MeshClusterLOD);
+#ifdef TOOLS_ENABLED
+	if (p_level == MODULE_INITIALIZATION_LEVEL_EDITOR) {
+		GDREGISTER_INTERNAL_CLASS(ClusterLODImportPlugin);
+		import_plugin.instantiate();
+		ResourceImporterScene::add_post_importer_plugin(import_plugin);
+	}
+#endif
 }
 
 void uninitialize_cluster_lod_module(ModuleInitializationLevel p_level) {
+#ifdef TOOLS_ENABLED
+	if (p_level == MODULE_INITIALIZATION_LEVEL_EDITOR && import_plugin.is_valid()) {
+		ResourceImporterScene::remove_post_importer_plugin(import_plugin);
+		import_plugin.unref();
+	}
+#endif
 }

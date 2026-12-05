@@ -9,6 +9,13 @@
 	<tutorials>
 	</tutorials>
 	<methods>
+		<method name="apply" qualifiers="const">
+			<return type="void" />
+			<param index="0" name="mesh" type="Mesh" />
+			<description>
+				Hands the hierarchy to the renderer for [member surface] of [param mesh]. The Forward+ renderer then draws, for every instance of the mesh, the cut picked on the GPU for the camera (shadows use the same cut). The mesh must be the one the hierarchy was built from. Not saved with the mesh.
+			</description>
+		</method>
 		<method name="build" qualifiers="static">
 			<return type="MeshClusterLOD" />
 			<param index="0" name="mesh" type="Mesh" />
