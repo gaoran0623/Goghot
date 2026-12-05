@@ -30,6 +30,7 @@
   13. 退出时崩溃：脚本语言结束前先让 RenderingDevice 跑完并释放挂起的异步下载回调（常是 GDScript lambda，原来在显示服务器释放时才销毁，GDScript 已结束 → 崩溃；`main/main.cpp`、`rendering_device`；不属于 GI，2026-11-29 用户要求）
   14. Goghot 曝光取代相机自带自动曝光：扩展登记的 GI 效果含曝光时（`RenderingServer.goghot_gi_set_replaces_auto_exposure`），开了 Goghot GI 的视图跳过 CameraAttributes 的自动曝光，其余视图不变（`renderer_scene_render_rd`、两个 RD 渲染器；2026-11-29 用户同意）
   15. 编辑器启动后立即退出（`--headless --import`、无缓存的项目）时崩溃：延迟执行的扩展类文档生成在文档数据释放后才运行，改为数据已释放就跳过（`editor/doc/editor_help.cpp`；上游 bug，不属于 GI，2026-11-30）
+  16. 新模块 `modules/cluster_lod`：`MeshClusterLOD` 资源，网格表面的 cluster LOD 层级（虚拟几何步骤 1；2026-12-05）
 - **主体全部放在 GDExtension**（仓库根目录 `goghot/`）：探针、追踪、缓存、降噪、曝光。
 - 编辑器工具是 GDScript 插件 `goghot/plugin/`（装到项目的 `addons/goghot/`，和 GDExtension 同目录）：检查器里"Bake Impostor"按钮一键烘焙八面体 impostor（远景植被 LOD，不属于 GI；2026-11-28 用户要求）；模型导入面板勾 goghot/impostor 即导入时自动烘焙（模型旁的 `<模型>_impostor/` 文件夹是开关，编辑器启动时补导入）；卡片为轮廓条带（2026-11-29）
 - commit 前缀：引擎补丁用 `[engine]`，扩展用 `[goghot]`，二者不混在同一个 commit。
@@ -71,9 +72,9 @@
    - 验收：所有场景 lum_ratio 在 0.85–1.15；A 档每个场景不输最好的原生 Godot GI；flicker_px < 0.5%；编辑器预览目视确认
    - 硬件：RTX 3060 级 1080p A 档 ≤ 4 ms、B 档在无 RT 显卡实测（需人工提供硬件，未测如实写）
    - 已知限制（不做）：ShaderMaterial 命中材质的逐像素颜色（现在只有平均色，逐像素需 surface cache 材质卡）、自定义天空 shader（需新引擎补丁）
-8. 虚拟几何（类 Nanite；2026-12-05 加入计划，未开始；工程量大，按步骤做、每步单独验收，每步都要能单独带来收益）：
+8. 虚拟几何（类 Nanite；2026-12-05 加入计划；工程量大，按步骤做、每步单独验收，每步都要能单独带来收益）：
    - 已有基础：光追 fallback LOD（"画面用高模、光追用低模"）、方向光阴影缓存（补丁 12）
-   - 步骤 1：导入时生成 cluster（≤128 三角形）+ 层级 DAG：按组锁外边界做简化，保证不同精度拼接无裂缝；误差和包围球自下而上单调传递（编辑器导入插件 / 引擎导入器）
+   - 步骤 1（已完成，引擎补丁 16）：`MeshClusterLOD.build` 生成 cluster（≤128 三角形）+ 层级 DAG：按组锁外边界做简化，不同精度拼接无裂缝；误差和包围球自下而上单调传递；`get_cut` 按视点选层。已知不足：开放边多、零件分散的网格简化到约 30% 就停（边界不动）。导入时生成放到步骤 2，和渲染一起定存储格式
    - 步骤 2：GPU 按块剔除（视锥、法线锥背面、上一帧 HZB 遮挡）+ 按屏幕误差选精度，间接绘制（引擎补丁，Forward+）
    - 步骤 3：可见性缓冲 + 材质分块着色（引擎补丁，改动最大）
    - 步骤 4：GI 光追直接用 DAG 的粗级做 BLAS；阴影用更粗的级
