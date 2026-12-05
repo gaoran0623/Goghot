@@ -193,6 +193,8 @@ private:
 		RID uniform_set;
 		Vector3 view;
 		float threshold = -1.0;
+		float min_distance = 0.0;
+		uint32_t flags = 0;
 		uint32_t test_count = 0;
 		Plane planes[4];
 	};
@@ -227,6 +229,7 @@ private:
 		};
 		LocalVector<Pending> pending;
 		uint32_t shadow_pass_key = 0; // Set while filling a shadow pass that can be culled.
+		float shadow_texel = 0.0; // World size of a texel of that pass (orthographic), 0 if unknown.
 	} cluster_lod;
 
 	// Deferred lighting of cluster LOD surfaces (virtual geometry step 3): a G-buffer pass after the depth

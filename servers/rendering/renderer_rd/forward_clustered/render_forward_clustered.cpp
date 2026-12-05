@@ -378,7 +378,8 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		if (shadow_pass || p_pass_mode == PASS_MODE_DEPTH) { //regular depth pass can use these too
 			material_uniform_set = surf->material_uniform_set_shadow;
 			shader = surf->shader_shadow;
-			mesh_surface = surf->surface_shadow;
+			// A separate shadow mesh has no clusters: drawn whole (LOD 0), it would cost more than the cut.
+			mesh_surface = surf->cluster_lod_active ? surf->surface : surf->surface_shadow;
 
 		} else {
 #ifdef DEBUG_ENABLED
@@ -584,7 +585,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				if (p_params->cluster_shadow_key) {
 					const uint64_t frame = RSG::rasterizer->get_frame_number();
 					for (const ClusterLODPassCut &pass_cut : cut.pass_cuts) {
-						if (pass_cut.key == p_params->cluster_shadow_key && pass_cut.last_frame == frame) { // Not used this frame: the surface is inside the frustum.
+						if (pass_cut.key == p_params->cluster_shadow_key && pass_cut.last_frame == frame) { // Made for this pass this frame.
 							cluster_draws = pass_cut.draw_buffer;
 							cluster_counts = pass_cut.count_buffer;
 							cluster_draws_offset = 0;
@@ -1542,10 +1543,17 @@ void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardCluster
 
 	// Clusters whose parent error is at most threshold * (distance to the nearest sphere) are never chosen;
 	// they come last in the list. Skinned meshes may move outside the box, so they test all.
+	// Shadow passes: geometric error under a shadow texel does not show, so they take a coarser cut.
+	const bool shadow_pass = cluster_lod.shadow_pass_key != 0;
+	float min_distance = 0.0;
+	if (shadow_pass && cluster_lod.shadow_texel > 0.0 && threshold > 0.0) {
+		const Vector3 scale = p_instance->transform.basis.get_scale_abs();
+		min_distance = cluster_lod.shadow_texel / MAX(scale.x, MAX(scale.y, scale.z)) / threshold;
+	}
 	uint32_t test_count = cut.cluster_count;
 	if (p_instance->mesh_instance.is_null()) {
 		const Vector3 nearest = view.clamp(cut.sphere_bounds.position, cut.sphere_bounds.position + cut.sphere_bounds.size);
-		const float limit = threshold * view.distance_to(nearest);
+		const float limit = threshold * MAX(view.distance_to(nearest), min_distance);
 		if (limit > 0.0) {
 			uint32_t lo = 0;
 			uint32_t hi = cut.cluster_count;
@@ -1562,10 +1570,10 @@ void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardCluster
 		}
 	}
 
-	bool shadow_culled = cluster_lod.shadow_pass_key != 0 && can_cull;
-	Plane shadow_planes[4];
+	bool shadow_culled = shadow_pass && can_cull;
+	Plane shadow_planes[4] = {};
 	if (shadow_culled) {
-		// Nothing to cull when the whole surface is inside the pass's frustum: it draws the full cut.
+		// Nothing to cull when the whole surface is inside the pass's frustum.
 		_cluster_lod_side_planes(p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_instance->transform, shadow_planes);
 		bool inside = true;
 		for (int i = 0; i < 4 && inside; i++) {
@@ -1577,8 +1585,9 @@ void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardCluster
 		shadow_culled = !inside;
 	}
 
-	if (shadow_culled) {
-		// Shadow pass: a cut culled to this pass's frustum, kept per pass.
+	if (shadow_pass) {
+		// Shadow pass: its own cut, culled to this pass's frustum when the surface is not all inside, kept per pass.
+		const uint32_t flags = 4 | (shadow_culled ? 1 : 0);
 		const uint64_t frame = RSG::rasterizer->get_frame_number();
 		int index = -1;
 		for (uint32_t i = 0; i < cut.pass_cuts.size(); i++) {
@@ -1600,11 +1609,13 @@ void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardCluster
 		ClusterLODPassCut &pass_cut = cut.pass_cuts[index];
 		pass_cut.last_frame = frame;
 		const Plane *planes = shadow_planes;
-		if (pass_cut.view == view && pass_cut.threshold == threshold && pass_cut.test_count == test_count && planes[0] == pass_cut.planes[0] && planes[1] == pass_cut.planes[1] && planes[2] == pass_cut.planes[2] && planes[3] == pass_cut.planes[3]) {
+		if (pass_cut.view == view && pass_cut.threshold == threshold && pass_cut.min_distance == min_distance && pass_cut.flags == flags && pass_cut.test_count == test_count && planes[0] == pass_cut.planes[0] && planes[1] == pass_cut.planes[1] && planes[2] == pass_cut.planes[2] && planes[3] == pass_cut.planes[3]) {
 			return;
 		}
 		pass_cut.view = view;
 		pass_cut.threshold = threshold;
+		pass_cut.min_distance = min_distance;
+		pass_cut.flags = flags;
 		pass_cut.test_count = test_count;
 		for (int i = 0; i < 4; i++) {
 			pass_cut.planes[i] = planes[i];
@@ -1664,7 +1675,7 @@ void RenderForwardClustered::_cluster_lod_flush() {
 		uint32_t culled_base;
 		uint32_t flags;
 		float cull_view[3];
-		float pad;
+		float min_distance;
 		float planes[4][4];
 	};
 
@@ -1685,11 +1696,11 @@ void RenderForwardClustered::_cluster_lod_flush() {
 		const uint32_t groups = MAX((test_count + 63) / 64, 1u);
 		pc.groups_x = MIN(groups, 65535u);
 		pc.culled_base = cut->cluster_count;
-		pc.flags = pass_cut ? (1 | 4) : cut->cull_flags; // Shadow passes: frustum only.
+		pc.flags = pass_cut ? pass_cut->flags : cut->cull_flags; // Shadow passes: frustum only.
 		pc.cull_view[0] = cut->cull_view.x;
 		pc.cull_view[1] = cut->cull_view.y;
 		pc.cull_view[2] = cut->cull_view.z;
-		pc.pad = 0;
+		pc.min_distance = pass_cut ? pass_cut->min_distance : 0.0f;
 		for (int i = 0; i < 4; i++) {
 			pc.planes[i][0] = planes[i].normal.x;
 			pc.planes[i][1] = planes[i].normal.y;
@@ -3522,10 +3533,13 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 		cluster_key = MAX(cluster_key, 1u);
 	}
 	cluster_lod.shadow_pass_key = cluster_key;
+	// Directional shadows: a texel's world size. shortcut: perspective (spot/omni) passes keep the camera's cut; upgrade with a light-distance metric if their cost shows.
+	cluster_lod.shadow_texel = (cluster_key != 0 && p_projection.is_orthogonal()) ? 2.0f / (p_projection.columns[0][0] * p_rect.size.x) : 0.0f;
 
 	uint32_t render_list_from = render_list[RENDER_LIST_SECONDARY].elements.size();
 	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true);
 	cluster_lod.shadow_pass_key = 0;
+	cluster_lod.shadow_texel = 0.0;
 	uint32_t render_list_size = render_list[RENDER_LIST_SECONDARY].elements.size() - render_list_from;
 	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
 	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);

@@ -9,6 +9,7 @@
 // projected(own) <= threshold < projected(parent); neighbours compute the same value for the group
 // they share, so the cut has no cracks. The chosen clusters inside the frustum (and, for camera passes,
 // not facing away) also go to a second, culled draw list.
+// Shadow passes pass a minimum distance: errors below a shadow texel are always fine there.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -59,7 +60,7 @@ layout(push_constant, std430) uniform Params {
 	uint culled_base; // Where the culled list starts (all clusters).
 	uint flags;
 	vec3 cull_view; // Mesh space camera of the culled list.
-	float pad1;
+	float min_distance; // Distances below count as this: errors under threshold * min_distance are always fine (shadow texel).
 	vec4 planes[4]; // Mesh space side planes of the frustum, normals pointing out.
 }
 params;
@@ -68,7 +69,7 @@ float projected(vec4 sphere, float error) {
 	if (error <= 0.0) {
 		return 0.0;
 	}
-	float d = distance(params.view, sphere.xyz) - sphere.w;
+	float d = max(distance(params.view, sphere.xyz) - sphere.w, params.min_distance);
 	return d > 0.0 ? error / d : 3.0e38;
 }
 
