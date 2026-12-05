@@ -231,8 +231,6 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	print_line("\n**vertex_globals:\n" + gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX]);
 	print_line("\n**fragment_globals:\n" + gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT]);
 #endif
-	SceneShaderForwardClustered::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
-
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;
 	texture_uniforms = gen_code.texture_uniforms;
@@ -269,6 +267,37 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 			}
 		}
 	}
+
+	// The visibility buffer runs the material's vertex code per triangle corner inside the lighting pass
+	// (fragment stage) and its fragment code in a loop over the triangles of each 2x2 block: no vertex
+	// stage globals the fragment stage lacks (varyings, functions only the vertex code calls), no discard
+	// (it would end the loop for the whole block), no custom attributes, local vertex space.
+	vb_visibility_capable = vb_capable && !uses_discard;
+	if (vb_visibility_capable) {
+		const String &fragment_globals = gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT];
+		for (const String &line : gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX].split("\n", false)) {
+			if (!line.strip_edges().is_empty() && !fragment_globals.contains(line)) {
+				vb_visibility_capable = false;
+				break;
+			}
+		}
+	}
+	if (vb_visibility_capable) {
+		static const char *excluded_defines[] = { "SKIP_TRANSFORM_USED", "VERTEX_WORLD_COORDS_USED", "CUSTOM0_USED", "CUSTOM1_USED", "CUSTOM2_USED", "CUSTOM3_USED" };
+		for (const String &define : gen_code.defines) {
+			for (const char *excluded : excluded_defines) {
+				if (define.contains(String("#define ") + excluded + "\n")) {
+					vb_visibility_capable = false;
+				}
+			}
+		}
+	}
+	if (!vb_visibility_capable) {
+		// The visibility variants compile for every material that compiles the deferred group: without the vertex code.
+		gen_code.defines.push_back("#define VB_VISIBILITY_DISABLED\n");
+	}
+
+	SceneShaderForwardClustered::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
 }
 
 bool SceneShaderForwardClustered::ShaderData::is_animated() const {
@@ -347,6 +376,11 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 		} break;
 		case PIPELINE_VERSION_VB_GBUFFER:
 			return ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT + SHADER_VB_VERSION_GBUFFER;
+		case PIPELINE_VERSION_VB_ID:
+			return ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT + SHADER_VB_VERSION_ID;
+		case PIPELINE_VERSION_VB_NORMALS:
+			return ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT + SHADER_VB_VERSION_NORMALS;
+		case PIPELINE_VERSION_VB_VISIBILITY:
 		case PIPELINE_VERSION_VB_LIGHTING: {
 			uint32_t vb_flags = 0;
 			if (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_SEPARATE_SPECULAR) {
@@ -355,7 +389,7 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 			if (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) {
 				vb_flags |= 2;
 			}
-			return ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT + SHADER_VB_VERSION_LIGHTING + vb_flags;
+			return ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT + (p_pipeline_version == PIPELINE_VERSION_VB_VISIBILITY ? SHADER_VB_VERSION_VISIBILITY : SHADER_VB_VERSION_LIGHTING) + vb_flags;
 		} break;
 		default: {
 			DEV_ASSERT(false && "Unknown pipeline version.");
@@ -468,9 +502,9 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 	multisample_state.sample_count = RD::get_singleton()->framebuffer_format_get_texture_samples(p_pipeline_key.framebuffer_format_id, 0);
 
 	RD::PipelineColorBlendState blend_state;
-	if (p_pipeline_key.version == PIPELINE_VERSION_VB_LIGHTING) {
+	if (p_pipeline_key.version == PIPELINE_VERSION_VB_LIGHTING || p_pipeline_key.version == PIPELINE_VERSION_VB_VISIBILITY || p_pipeline_key.version == PIPELINE_VERSION_VB_NORMALS) {
 		// One full-screen triangle per instance; the material depth names the instance (EQUAL test).
-		blend_state = blend_state_color_opaque;
+		blend_state = p_pipeline_key.version == PIPELINE_VERSION_VB_NORMALS ? RD::PipelineColorBlendState::create_disabled(1) : blend_state_color_opaque;
 		depth_stencil_state = RD::PipelineDepthStencilState();
 		depth_stencil_state.enable_depth_test = true;
 		depth_stencil_state.enable_depth_write = false;
@@ -481,6 +515,9 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 	} else if (p_pipeline_key.version == PIPELINE_VERSION_VB_GBUFFER) {
 		// Normal/roughness, albedo, material, emission, normals, instance.
 		blend_state = RD::PipelineColorBlendState::create_disabled(6);
+	} else if (p_pipeline_key.version == PIPELINE_VERSION_VB_ID) {
+		// Depth and the visibility ID (instance + 1, triangle).
+		blend_state = RD::PipelineColorBlendState::create_disabled(1);
 	} else if (p_pipeline_key.version == PIPELINE_VERSION_COLOR_PASS) {
 		if (p_pipeline_key.color_pass_flags & PIPELINE_COLOR_PASS_FLAG_TRANSPARENT) {
 			if (alpha_antialiasing_mode == ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE) {
@@ -743,6 +780,19 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_VB, "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_VB_GBUFFER\n", false));
 		for (uint32_t i = 0; i < 4; i++) {
 			String version = "\n#define MODE_VB_LIGHTING\n";
+			if (i & 1) {
+				version += "#define MODE_SEPARATE_SPECULAR\n";
+			}
+			if (i & 2) {
+				version += "#define MOTION_VECTORS\n";
+			}
+			shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_VB, version, false));
+		}
+		// Visibility buffer (SHADER_VB_VERSION_ID, _NORMALS, _VISIBILITY).
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_VB, "\n#define MODE_RENDER_DEPTH\n#define MODE_VB_ID\n", false));
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_VB, "\n#define MODE_VB_LIGHTING\n#define MODE_VB_VISIBILITY\n#define MODE_VB_NORMALS\n", false));
+		for (uint32_t i = 0; i < 4; i++) {
+			String version = "\n#define MODE_VB_LIGHTING\n#define MODE_VB_VISIBILITY\n";
 			if (i & 1) {
 				version += "#define MODE_SEPARATE_SPECULAR\n";
 			}

@@ -103,7 +103,7 @@ void main() {
 	draw.instance_count = 1;
 	draw.first_index = c.first_index;
 	draw.vertex_offset = 0;
-	draw.first_instance = 0;
+	draw.first_instance = c.first_index / 3; // Triangle base: the visibility buffer stores triangles of the index buffer.
 	uint culled_base = 0;
 	if (!bool(params.flags & FLAG_CULLED_ONLY)) {
 		draws.data[atomicAdd(draw_counts.draw_count, 1)] = draw;

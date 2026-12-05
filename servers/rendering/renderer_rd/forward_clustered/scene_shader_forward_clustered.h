@@ -79,7 +79,10 @@ public:
 	enum ShaderVBVersion {
 		SHADER_VB_VERSION_GBUFFER,
 		SHADER_VB_VERSION_LIGHTING, // + 1 separate specular, + 2 motion vectors.
-		SHADER_VB_VERSION_COUNT = SHADER_VB_VERSION_LIGHTING + 4
+		SHADER_VB_VERSION_ID = SHADER_VB_VERSION_LIGHTING + 4,
+		SHADER_VB_VERSION_NORMALS,
+		SHADER_VB_VERSION_VISIBILITY, // + 1 separate specular, + 2 motion vectors.
+		SHADER_VB_VERSION_COUNT = SHADER_VB_VERSION_VISIBILITY + 4
 	};
 
 	enum PipelineVersion {
@@ -95,6 +98,9 @@ public:
 		PIPELINE_VERSION_COLOR_PASS,
 		PIPELINE_VERSION_VB_GBUFFER,
 		PIPELINE_VERSION_VB_LIGHTING,
+		PIPELINE_VERSION_VB_ID,
+		PIPELINE_VERSION_VB_NORMALS,
+		PIPELINE_VERSION_VB_VISIBILITY,
 		PIPELINE_VERSION_MAX
 	};
 
@@ -282,6 +288,7 @@ public:
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_z_clip_scale = false;
 		bool vb_capable = false; // Opaque lit surface the deferred lighting pass can shade (see set_code()).
+		bool vb_visibility_capable = false; // Can also be shaded from a visibility buffer (material code runs in the lighting pass).
 		RSE::CullMode cull_mode = RSE::CULL_MODE_DISABLED;
 
 		bool stencil_enabled = false;

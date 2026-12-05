@@ -375,9 +375,11 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 	s->format = new_surface.format;
 	s->primitive = new_surface.primitive;
+	s->storage_buffers = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER) || !new_surface.cluster_info.is_empty();
 
 	const bool use_as_storage = (new_surface.skin_data.size() || mesh->blend_shape_count > 0);
-	const bool requested_storage_buffer = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER);
+	// Cluster LOD surfaces may be shaded from a visibility buffer, which reads the vertices as storage buffers.
+	const bool requested_storage_buffer = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER) || !new_surface.cluster_info.is_empty();
 	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 	const BitField<RD::BufferCreationBits> requested_storage_flag = requested_storage_buffer ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 
@@ -556,6 +558,7 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 	if (s.cluster_lod) {
 		RD::get_singleton()->free_rid(s.cluster_lod->index_buffer);
 		RD::get_singleton()->free_rid(s.cluster_lod->cluster_buffer);
+		RD::get_singleton()->free_rid(s.cluster_lod->vertex_format_buffer);
 		memdelete(s.cluster_lod);
 	}
 
@@ -689,6 +692,7 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 	if (s.cluster_lod) {
 		RD::get_singleton()->free_rid(s.cluster_lod->index_buffer);
 		RD::get_singleton()->free_rid(s.cluster_lod->cluster_buffer);
+		RD::get_singleton()->free_rid(s.cluster_lod->vertex_format_buffer);
 		memdelete(s.cluster_lod);
 		s.cluster_lod = nullptr;
 	}
@@ -761,9 +765,49 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 			ERR_FAIL_COND_MSG((uint32_t)p_indices[i] >= s.vertex_count, "Cluster LOD index out of the surface's vertices.");
 		}
 
+		if (!s.storage_buffers && s.skin_buffer.is_null()) {
+			// Set after the surface was created: recreate its buffers as storage capable (the vertex arrays
+			// depending on them are freed with them and rebuilt on demand).
+			RID *buffers[2] = { &s.vertex_buffer, &s.attribute_buffer };
+			for (RID *buffer : buffers) {
+				if (buffer->is_valid()) {
+					const Vector<uint8_t> data = RD::get_singleton()->buffer_get_data(*buffer);
+					RD::get_singleton()->free_rid(*buffer);
+					*buffer = RD::get_singleton()->vertex_buffer_create(data.size(), data, RD::BUFFER_CREATION_AS_STORAGE_BIT);
+				}
+			}
+			s.version_lock.lock();
+			if (s.versions) {
+				memfree(s.versions);
+				s.versions = nullptr;
+				s.version_count = 0;
+			}
+			s.version_lock.unlock();
+			s.storage_buffers = true;
+		}
+
 		s.cluster_lod = memnew(Mesh::Surface::ClusterLOD);
 		s.cluster_lod->cluster_count = cluster_count;
-		s.cluster_lod->index_buffer = RD::get_singleton()->index_buffer_create(p_indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(reinterpret_cast<const uint8_t *>(p_indices.ptr()), p_indices.size() * sizeof(int32_t)));
+		s.cluster_lod->index_buffer = RD::get_singleton()->index_buffer_create(p_indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(reinterpret_cast<const uint8_t *>(p_indices.ptr()), p_indices.size() * sizeof(int32_t)), false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
+		if (s.storage_buffers) {
+			// Vertex format for storage reads (vb_fetch_inc.glsl): flags, position stride, normal offset and
+			// stride (in the vertex buffer), attribute stride, color / UV / UV2 offsets.
+			uint32_t offsets[RSE::ARRAY_MAX];
+			uint32_t vertex_stride, normal_stride, attrib_stride, skin_stride;
+			RS::get_singleton()->mesh_surface_make_offsets_from_format(s.format, s.vertex_count, s.index_count, offsets, vertex_stride, normal_stride, attrib_stride, skin_stride);
+			uint32_t f[8] = {};
+			f[0] = ((s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) ? 1 : 0) | ((s.format & RSE::ARRAY_FORMAT_NORMAL) ? 2 : 0) | ((s.format & RSE::ARRAY_FORMAT_TANGENT) ? 4 : 0) |
+					((s.format & RSE::ARRAY_FORMAT_COLOR) ? 8 : 0) | ((s.format & RSE::ARRAY_FORMAT_TEX_UV) ? 16 : 0) | ((s.format & RSE::ARRAY_FORMAT_TEX_UV2) ? 32 : 0) |
+					(s.storage_buffers ? 64 : 0);
+			f[1] = vertex_stride;
+			f[2] = vertex_stride * s.vertex_count;
+			f[3] = normal_stride;
+			f[4] = attrib_stride;
+			f[5] = offsets[RSE::ARRAY_COLOR];
+			f[6] = offsets[RSE::ARRAY_TEX_UV];
+			f[7] = offsets[RSE::ARRAY_TEX_UV2];
+			s.cluster_lod->vertex_format_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(f), Span<uint8_t>(reinterpret_cast<const uint8_t *>(f), sizeof(f)));
+		}
 		s.cluster_lod->index_array = RD::get_singleton()->index_array_create(s.cluster_lod->index_buffer, 0, p_indices.size());
 		s.cluster_lod->cluster_buffer = RD::get_singleton()->storage_buffer_create(clusters.size(), clusters);
 		s.cluster_lod->parent_errors = parent_errors;

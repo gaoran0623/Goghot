@@ -132,12 +132,14 @@ private:
 				RID index_buffer; // Indices of all clusters; each drawn cluster is an indirect draw of its range.
 				RID index_array;
 				RID cluster_buffer; // Storage: per cluster own sphere, parent sphere, normal cone, (own error, parent error, first index, index count).
+				RID vertex_format_buffer; // Uniform: how to read the surface's buffers as storage (visibility buffer shading).
 				Vector<float> parent_errors; // Of the clusters in the cluster buffer's order (descending).
 				AABB sphere_bounds; // Encloses all cluster spheres: no sphere is nearer to a view than this box.
 				Vector<int32_t> info; // As given, to return the surface (indices are read back from the GPU).
 				Vector<float> bounds;
 			};
 			ClusterLOD *cluster_lod = nullptr;
+			bool storage_buffers = false; // Vertex, attribute and index buffers can be read as storage buffers.
 
 			AABB aabb;
 
@@ -476,6 +478,14 @@ public:
 	_FORCE_INLINE_ bool mesh_surface_has_lod(void *p_surface) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 		return s->lod_count > 0;
+	}
+
+	_FORCE_INLINE_ RID mesh_surface_get_vertex_buffer(void *p_surface) const {
+		return reinterpret_cast<Mesh::Surface *>(p_surface)->vertex_buffer;
+	}
+
+	_FORCE_INLINE_ RID mesh_surface_get_attribute_buffer(void *p_surface) const {
+		return reinterpret_cast<Mesh::Surface *>(p_surface)->attribute_buffer;
 	}
 
 	_FORCE_INLINE_ const Mesh::Surface::ClusterLOD *mesh_surface_get_cluster_lod(void *p_surface) const {

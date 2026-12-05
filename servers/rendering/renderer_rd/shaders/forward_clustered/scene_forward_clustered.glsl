@@ -159,6 +159,10 @@ layout(location = 9) out float dp_clip;
 
 layout(location = 10) out flat uint instance_index_interp;
 
+#ifdef MODE_VB_ID
+layout(location = 14) out flat uint vb_triangle_base; // First triangle of the cluster draw (its first instance).
+#endif
+
 #ifdef USE_MULTIVIEW
 #extension GL_EXT_multiview : enable
 #define ViewIndex gl_ViewIndex
@@ -792,9 +796,12 @@ void _unpack_vertex_attributes(vec4 p_vertex_in, vec3 p_compressed_aabb_position
 
 void main() {
 	uint instance_index = draw_call.instance_index;
-	if (!sc_multimesh()) {
+	if (!sc_multimesh() && draw_call.multimesh_motion_vectors_current_offset != CLUSTER_DRAW_MARK) {
 		instance_index += INSTANCE_INDEX;
 	}
+#ifdef MODE_VB_ID
+	vb_triangle_base = INSTANCE_INDEX;
+#endif
 
 	instance_index_interp = instance_index;
 
@@ -984,6 +991,10 @@ layout(location = 9) in float dp_clip;
 layout(location = 10) in flat uint instance_index_interp;
 #endif // !MODE_VB_LIGHTING
 
+#ifdef MODE_VB_ID
+layout(location = 14) in flat uint vb_triangle_base;
+#endif
+
 #ifdef USE_LIGHTMAP
 #include "../bicubic_filter_inc.glsl"
 #endif //USE_LIGHTMAP
@@ -1044,6 +1055,271 @@ layout(set = MATERIAL_UNIFORM_SET, binding = 0, std140) uniform MaterialUniforms
 #GLOBALS
 
 #ifdef MODE_VB_LIGHTING
+// Reads the current and previous projection by name (never multiview here).
+#undef projection_matrix
+#undef inv_projection_matrix
+
+ivec2 vb_pixel;
+vec3 vb_geo_normal;
+
+#ifdef MODE_VB_VISIBILITY
+// Visibility buffer: the ID buffer names the instance and the triangle of each pixel. The surface is
+// rebuilt here: the triangle's corners are read from the mesh buffers, run through the material's
+// vertex code and interpolated at the pixel; the material's fragment code runs once per distinct
+// triangle of the 2x2 block, with every lane extrapolating the same triangle, so derivatives match a
+// rasterized triangle. The lighting then runs once per pixel.
+layout(set = 4, binding = 0) uniform utexture2D vb_id_buffer; // Instance + 1, triangle.
+layout(set = 4, binding = 1, std430) restrict readonly buffer VBIndices {
+	uint data[];
+}
+vb_indices;
+layout(set = 4, binding = 2, std430) restrict readonly buffer VBVertices {
+	uint data[];
+}
+vb_vertices;
+layout(set = 4, binding = 3, std430) restrict readonly buffer VBAttributes {
+	uint data[];
+}
+vb_attributes;
+layout(set = 4, binding = 4, std140) uniform VBFormat { // See MeshStorage::mesh_surface_set_cluster_lod().
+	uint flags;
+	uint position_stride;
+	uint normal_offset;
+	uint normal_stride;
+	uint attrib_stride;
+	uint color_offset;
+	uint uv_offset;
+	uint uv2_offset;
+}
+vb_format;
+#ifdef MODE_VB_NORMALS
+// Roughness is only known after the material code: the previous frame's, reprojected.
+layout(set = 4, binding = 5) uniform texture2D vb_roughness_history;
+#define vb_normal_roughness_output frag_color // Written to the normal / roughness buffer.
+#else
+layout(set = 4, binding = 5, rgba8) uniform restrict writeonly image2D vb_roughness_out;
+#endif
+
+#define VB_COMPRESSED 1u
+#define VB_NORMAL 2u
+#define VB_COLOR 8u
+#define VB_UV 16u
+#define VB_UV2 32u
+
+#undef INSTANCE_INDEX
+#undef VERTEX_INDEX
+#define INSTANCE_INDEX 0
+#define VERTEX_INDEX int(vb_vertex_index)
+uint vb_vertex_index;
+
+bool vb_material_pass = false;
+
+// Material outputs of the material pass (vb_m_*) and those kept for this pixel (vb_s_*).
+vec3 vb_m_albedo, vb_s_albedo;
+float vb_m_metallic, vb_s_metallic, vb_m_specular, vb_s_specular, vb_m_ao, vb_s_ao;
+float vb_m_ao_light_affect, vb_s_ao_light_affect, vb_m_roughness, vb_s_roughness;
+vec3 vb_m_emission, vb_s_emission, vb_m_normal, vb_s_normal, vb_m_geo_normal;
+vec3 vb_s_vertex;
+vec2 vb_s_uv2;
+
+void vb_axis_angle_to_tbn(vec3 axis, float angle, out vec3 tangent, out vec3 binormal, out vec3 normal) {
+	float c = cos(angle);
+	float s = sin(angle);
+	vec3 omc_axis = (1.0 - c) * axis;
+	vec3 s_axis = s * axis;
+	tangent = omc_axis.xxx * axis + vec3(c, -s_axis.z, s_axis.y);
+	binormal = omc_axis.yyy * axis + vec3(s_axis.z, c, -s_axis.x);
+	normal = omc_axis.zzz * axis + vec3(-s_axis.y, s_axis.x, c);
+}
+
+vec2 vb_read_uv(uint p_offset) {
+	uint a = (vb_format.attrib_stride * vb_vertex_index + p_offset) >> 2;
+	if (bool(vb_format.flags & VB_COMPRESSED)) {
+		return unpackUnorm2x16(vb_attributes.data[a]);
+	}
+	return vec2(uintBitsToFloat(vb_attributes.data[a]), uintBitsToFloat(vb_attributes.data[a + 1]));
+}
+
+// One triangle corner as the vertex stage would output it (view space), the material's vertex code included.
+void vb_corner(in SceneData scene_data, uint instance_index, uint p_vertex, out vec3 r_vertex, out vec3 r_normal, out vec3 r_tangent, out vec3 r_binormal, out vec4 r_color, out vec2 r_uv, out vec2 r_uv2) {
+	vb_vertex_index = p_vertex;
+	uint flags = vb_format.flags;
+
+	uint p = (vb_format.position_stride * p_vertex) >> 2;
+	vec4 vertex_angle;
+	if (bool(flags & VB_COMPRESSED)) {
+		vertex_angle = vec4(unpackUnorm2x16(vb_vertices.data[p]), unpackUnorm2x16(vb_vertices.data[p + 1]));
+	} else {
+		vertex_angle = vec4(uintBitsToFloat(vb_vertices.data[p]), uintBitsToFloat(vb_vertices.data[p + 1]), uintBitsToFloat(vb_vertices.data[p + 2]), 1.0);
+	}
+	vec4 normal_in = vec4(0.5, 0.5, 0.0, 1.0); // Default (0, 0, 1), compressed form.
+	if (bool(flags & VB_NORMAL)) {
+		uint n = (vb_format.normal_offset + vb_format.normal_stride * p_vertex) >> 2;
+		normal_in.xy = unpackUnorm2x16(vb_vertices.data[n]);
+		if (!bool(flags & VB_COMPRESSED)) {
+			normal_in.zw = unpackUnorm2x16(vb_vertices.data[n + 1]); // Tangent, or the next normal (see MeshStorage).
+		}
+	}
+
+	vec3 vertex = vertex_angle.xyz * instances.data[instance_index].compressed_aabb_size_pad.xyz + instances.data[instance_index].compressed_aabb_position_pad.xyz;
+	vec3 normal_highp = oct_to_vec3(normal_in.xy * 2.0 - 1.0);
+	vec3 tangent;
+	vec3 binormal;
+	if (normal_in.z > 0.0 || normal_in.w < 1.0) {
+		vec2 signed_tangent_attrib = normal_in.zw * 2.0 - 1.0;
+		tangent = oct_to_vec3(vec2(signed_tangent_attrib.x, abs(signed_tangent_attrib.y) * 2.0 - 1.0));
+		binormal = normalize(cross(normal_highp, tangent) * sign(signed_tangent_attrib.y));
+	} else {
+		float angle = vertex_angle.w;
+		float binormal_sign = angle > 0.5 ? 1.0 : -1.0;
+		angle = abs(angle * 2.0 - 1.0) * M_PI;
+		vec3 axis = normal_highp;
+		vb_axis_angle_to_tbn(axis, angle, tangent, binormal, normal_highp);
+		binormal *= binormal_sign;
+	}
+
+	color_interp = vec4(1.0);
+	if (bool(flags & VB_COLOR)) {
+		color_interp = unpackUnorm4x8(vb_attributes.data[(vb_format.attrib_stride * p_vertex + vb_format.color_offset) >> 2]);
+	}
+	uv_interp = bool(flags & VB_UV) ? vb_read_uv(vb_format.uv_offset) : vec2(0.0);
+	uv2_interp = bool(flags & VB_UV2) ? vb_read_uv(vb_format.uv2_offset) : vec2(0.0);
+	vec4 uv_scale = instances.data[instance_index].uv_scale;
+	if (uv_scale != vec4(0.0)) {
+		uv_interp = (uv_interp - 0.5) * uv_scale.xy;
+		uv2_interp = (uv2_interp - 0.5) * uv_scale.zw;
+	}
+
+	// The names the material's vertex code uses.
+	vec4 instance_custom = vec4(0.0);
+	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1], scene_data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	mat4 read_model_matrix = transpose(mat4(instances.data[instance_index].transform[0], instances.data[instance_index].transform[1], instances.data[instance_index].transform[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	mat3 model_normal_matrix;
+	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE)) {
+		model_normal_matrix = transpose(inverse(mat3(read_model_matrix)));
+	} else {
+		model_normal_matrix = mat3(read_model_matrix);
+	}
+	mat4 read_view_matrix = transpose(mat4(scene_data.view_matrix[0], scene_data.view_matrix[1], scene_data.view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	mat4 projection_matrix = scene_data.projection_matrix;
+	mat4 inv_projection_matrix = scene_data.inv_projection_matrix;
+	vec3 eye_offset = vec3(0.0);
+	mat4 modelview = read_view_matrix * read_model_matrix;
+	mat3 modelview_normal = mat3(read_view_matrix) * model_normal_matrix;
+	vec2 read_viewport_size = scene_data.viewport_size;
+	float roughness_highp = 1.0;
+
+#ifndef VB_VISIBILITY_DISABLED
+	{
+#CODE : VERTEX
+	}
+#endif
+
+	r_vertex = (modelview * vec4(vertex, 1.0)).xyz;
+	r_normal = normalize(modelview_normal * normal_highp);
+	r_tangent = normalize(mat3(modelview) * tangent);
+	r_binormal = normalize(mat3(modelview) * binormal);
+	r_color = color_interp;
+	r_uv = uv_interp;
+	r_uv2 = uv2_interp;
+}
+
+float vb_cross2(vec2 a, vec2 b) {
+	return a.x * b.y - a.y * b.x;
+}
+
+// Sets the varyings to the given triangle at this lane's pixel (extrapolated outside the triangle).
+void vb_triangle(in SceneData scene_data, uint instance_index, uint p_triangle) {
+	vec3 p[3], n[3], t[3], b[3];
+	vec4 c[3];
+	vec2 u[3], u2[3];
+	for (uint i = 0; i < 3; i++) {
+		vb_corner(scene_data, instance_index, vb_indices.data[p_triangle * 3 + i], p[i], n[i], t[i], b[i], c[i], u[i], u2[i]);
+	}
+	vec4 c0 = scene_data.projection_matrix * vec4(p[0], 1.0);
+	vec4 c1 = scene_data.projection_matrix * vec4(p[1], 1.0);
+	vec4 c2 = scene_data.projection_matrix * vec4(p[2], 1.0);
+	vec2 s0 = c0.xy / c0.w;
+	vec2 e1 = c1.xy / c1.w - s0;
+	vec2 e2 = c2.xy / c2.w - s0;
+	vec2 d = gl_FragCoord.xy * scene_data.screen_pixel_size * 2.0 - 1.0 - s0;
+	float area = vb_cross2(e1, e2);
+	vec3 l = vec3(1.0, 0.0, 0.0);
+	if (abs(area) > 1e-20) {
+		l.y = vb_cross2(d, e2) / area;
+		l.z = vb_cross2(e1, d) / area;
+		l.x = 1.0 - l.y - l.z;
+		l /= vec3(c0.w, c1.w, c2.w); // Perspective correct.
+		l /= l.x + l.y + l.z;
+	}
+	vertex_interp = p[0] * l.x + p[1] * l.y + p[2] * l.z;
+	normal_interp = n[0] * l.x + n[1] * l.y + n[2] * l.z;
+	tangent_interp = t[0] * l.x + t[1] * l.y + t[2] * l.z;
+	binormal_interp = b[0] * l.x + b[1] * l.y + b[2] * l.z;
+	color_interp = c[0] * l.x + c[1] * l.y + c[2] * l.z;
+	uv_interp = u[0] * l.x + u[1] * l.y + u[2] * l.z;
+	uv2_interp = u2[0] * l.x + u2[1] * l.y + u2[2] * l.z;
+#ifdef DO_SIDE_CHECK
+	// Front faces are clockwise.
+	if (dot(cross(p[1] - p[0], p[2] - p[0]), p[0]) < 0.0) {
+		normal_interp = -normal_interp;
+	}
+#endif
+}
+
+// Last frame's clip position of vertex_interp (rigid: current transform inverse, then last frame's).
+vec4 vb_prev_clip(in SceneData scene_data, uint instance_index) {
+	mat4 inv_view = transpose(mat4(scene_data.inv_view_matrix[0], scene_data.inv_view_matrix[1], scene_data.inv_view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	mat4 model = transpose(mat4(instances.data[instance_index].transform[0], instances.data[instance_index].transform[1], instances.data[instance_index].transform[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	mat4 prev_model = transpose(mat4(instances.data[instance_index].prev_transform[0], instances.data[instance_index].prev_transform[1], instances.data[instance_index].prev_transform[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	mat4 prev_view = transpose(mat4(scene_data_block.prev_data.view_matrix[0], scene_data_block.prev_data.view_matrix[1], scene_data_block.prev_data.view_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+	vec4 prev_world = prev_model * (inverse(model) * (inv_view * vec4(vertex_interp, 1.0)));
+	return scene_data_block.prev_data.projection_matrix * (prev_view * prev_world);
+}
+
+void vb_motion(in SceneData scene_data, uint instance_index) {
+#ifdef MOTION_VECTORS
+	screen_position = scene_data.projection_matrix * vec4(vertex_interp, 1.0);
+	prev_screen_position = vb_prev_clip(scene_data, instance_index);
+#endif
+}
+
+void vb_save() {
+	vb_s_albedo = vb_m_albedo;
+	vb_s_metallic = vb_m_metallic;
+	vb_s_specular = vb_m_specular;
+	vb_s_ao = vb_m_ao;
+	vb_s_ao_light_affect = vb_m_ao_light_affect;
+	vb_s_roughness = vb_m_roughness;
+	vb_s_emission = vb_m_emission;
+	vb_s_normal = vb_m_normal;
+	vb_geo_normal = vb_m_geo_normal;
+	vb_s_vertex = vertex_interp;
+	vb_s_uv2 = uv2_interp;
+}
+
+// Varyings of the final (lighting) call: the kept pixel's surface.
+void vb_restore() {
+	vertex_interp = vb_s_vertex;
+	normal_interp = vb_s_normal;
+	tangent_interp = vec3(0.0);
+	binormal_interp = vec3(0.0);
+	color_interp = vec4(1.0);
+	uv_interp = vec2(0.0);
+	uv2_interp = vb_s_uv2;
+}
+
+void vb_surface(inout vec3 r_albedo, inout float r_metallic, inout float r_specular, inout float r_ao, inout float r_ao_light_affect, inout float r_roughness, inout vec3 r_emission) {
+	r_albedo = vb_s_albedo;
+	r_metallic = vb_s_metallic;
+	r_specular = vb_s_specular;
+	r_ao = vb_s_ao;
+	r_ao_light_affect = vb_s_ao_light_affect;
+	r_roughness = vb_s_roughness;
+	r_emission = vb_s_emission;
+}
+
+#else // !MODE_VB_VISIBILITY
 layout(set = 4, binding = 0) uniform texture2D vb_depth_buffer;
 layout(set = 4, binding = 1) uniform texture2D vb_albedo_buffer;
 layout(set = 4, binding = 2) uniform texture2D vb_material_buffer;
@@ -1051,14 +1327,7 @@ layout(set = 4, binding = 3) uniform texture2D vb_emission_buffer;
 layout(set = 4, binding = 4) uniform texture2D vb_normals_buffer;
 layout(set = 4, binding = 5) uniform utexture2D vb_instance_buffer;
 
-ivec2 vb_pixel;
 #define VB_FETCH(m_tex) texelFetch(sampler2D(m_tex, SAMPLER_NEAREST_CLAMP), vb_pixel, 0)
-
-// Reads the current and previous projection by name (never multiview here).
-#undef projection_matrix
-#undef inv_projection_matrix
-
-vec3 vb_geo_normal;
 
 // Rebuilds the varyings of a deferred-lit pixel: position from depth, normals from the G-buffer,
 // motion from the instance's current and previous transform (rigid motion only).
@@ -1116,10 +1385,21 @@ void vb_surface(inout vec3 r_albedo, inout float r_metallic, inout float r_specu
 	r_roughness = material.a;
 	r_emission = VB_FETCH(vb_emission_buffer).rgb;
 }
+#endif // !MODE_VB_VISIBILITY
 
 #define projection_matrix scene_data.projection_matrix
 #define inv_projection_matrix scene_data.inv_projection_matrix
 #endif // MODE_VB_LIGHTING
+
+// Texture streaming feedback needs the material's UVs: in the deferred lighting pass only the
+// visibility buffer's material pass has them.
+#if defined(MODE_VB_VISIBILITY)
+#define VB_MATERIAL_FEEDBACK &&vb_material_pass
+#elif defined(MODE_VB_LIGHTING)
+#define VB_MATERIAL_FEEDBACK &&false
+#else
+#define VB_MATERIAL_FEEDBACK
+#endif
 
 #ifdef MODE_RENDER_DEPTH
 
@@ -1150,6 +1430,10 @@ layout(location = 5) out uint vb_instance_output; // Instance index + 1.
 #endif
 
 #endif //MODE_RENDER_NORMAL
+
+#ifdef MODE_VB_ID
+layout(location = 0) out uvec2 vb_id_output; // Instance + 1, triangle.
+#endif
 #else // RENDER DEPTH
 
 #ifdef MODE_SEPARATE_SPECULAR
@@ -1275,7 +1559,7 @@ uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) {
 
 #endif //!MODE_RENDER DEPTH
 
-#if defined(MODE_RENDER_NORMAL_ROUGHNESS) || defined(MODE_RENDER_MATERIAL)
+#if defined(MODE_RENDER_NORMAL_ROUGHNESS) || defined(MODE_RENDER_MATERIAL) || defined(MODE_VB_NORMALS)
 // https://advances.realtimerendering.com/s2010/Kaplanyan-CryEngine3(SIGGRAPH%202010%20Advanced%20RealTime%20Rendering%20Course).pdf
 vec3 encode24(vec3 v) {
 	// Unsigned normal (handles most symmetry)
@@ -1298,7 +1582,7 @@ vec3 encode24(vec3 v) {
 #endif // MODE_RENDER_NORMAL_ROUGHNESS
 
 void fragment_shader(in SceneData scene_data) {
-#ifdef MODE_VB_LIGHTING
+#if defined(MODE_VB_LIGHTING) && !defined(MODE_VB_VISIBILITY)
 	vb_load(scene_data);
 #endif
 	uint instance_index = instance_index_interp;
@@ -1447,7 +1731,14 @@ void fragment_shader(in SceneData scene_data) {
 
 	{
 #ifdef MODE_VB_LIGHTING
-		vb_surface(albedo_highp, metallic_highp, specular, ao, ao_light_affect, roughness_highp, emission);
+#ifdef MODE_VB_VISIBILITY
+		if (vb_material_pass) {
+#CODE : FRAGMENT
+		} else
+#endif
+		{
+			vb_surface(albedo_highp, metallic_highp, specular, ao, ao_light_affect, roughness_highp, emission);
+		}
 #else
 #CODE : FRAGMENT
 #endif
@@ -1479,7 +1770,12 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef NORMAL_USED
 	vec3 geo_normal = normalize(normal);
 #ifdef MODE_VB_LIGHTING
-	geo_normal = vb_geo_normal;
+#ifdef MODE_VB_VISIBILITY
+	if (!vb_material_pass)
+#endif
+	{
+		geo_normal = vb_geo_normal;
+	}
 #endif
 #endif // NORMAL_USED
 
@@ -1492,7 +1788,7 @@ void fragment_shader(in SceneData scene_data) {
 	} else {
 		alpha = 1.0;
 	}
-#else
+#elif !defined(MODE_VB_LIGHTING) // The depth / ID pass discarded.
 	if (alpha < alpha_scissor_threshold) {
 		discard;
 	}
@@ -1502,7 +1798,7 @@ void fragment_shader(in SceneData scene_data) {
 #if defined(UV_USED) || defined(STREAMING_LOD_USED)
 #if defined(TEXTURE_STREAMING)
 #if !defined(MODE_RENDER_DEPTH)
-	if (sc_material_feedback()) {
+	if (sc_material_feedback() VB_MATERIAL_FEEDBACK) {
 		// Instance has materials which require feedback.
 #if !defined(STREAMING_LOD_USED)
 		vec2 uv_ddx = dFdx(uv_interp);
@@ -1547,7 +1843,7 @@ void fragment_shader(in SceneData scene_data) {
 	} else {
 		alpha = 1.0;
 	}
-#else
+#elif !defined(MODE_VB_LIGHTING)
 	if (alpha < compute_alpha_hash_threshold(object_pos, alpha_hash_scale)) {
 		discard;
 	}
@@ -1622,6 +1918,23 @@ void fragment_shader(in SceneData scene_data) {
 		discard;
 	}
 #endif // MODE_RENDER_MATERIAL
+#endif
+
+#ifdef MODE_VB_VISIBILITY
+	if (vb_material_pass) { // The lighting runs once, after the material pass of every triangle of the block.
+		vb_m_albedo = albedo;
+		vb_m_metallic = metallic;
+		vb_m_specular = specular;
+		vb_m_ao = ao;
+		vb_m_ao_light_affect = ao_light_affect;
+		vb_m_roughness = roughness;
+		vb_m_emission = emission;
+#ifdef NORMAL_USED
+		vb_m_normal = normal;
+		vb_m_geo_normal = geo_normal;
+#endif
+		return;
+	}
 #endif
 
 	/////////////////////// FOG //////////////////////
@@ -1797,6 +2110,9 @@ void fragment_shader(in SceneData scene_data) {
 
 #endif //not render depth
 
+#ifdef MODE_VB_ID
+	vb_id_output = uvec2(instance_index + 1u, vb_triangle_base + uint(gl_PrimitiveID));
+#endif
 #ifdef MODE_VB_GBUFFER
 	// Before the roughness limiter and the emission exposure: the lighting pass applies those.
 	vb_albedo_output = vec4(albedo, ao);
@@ -3371,5 +3687,63 @@ void main() {
 	}
 #endif
 
+#ifdef MODE_VB_VISIBILITY
+	uint instance_index = draw_call.instance_index;
+	instance_index_interp = instance_index;
+	vb_pixel = ivec2(gl_FragCoord.xy);
+	ivec2 block = vb_pixel & ~1;
+	uvec2 ids[4];
+	for (int i = 0; i < 4; i++) {
+		ids[i] = texelFetch(usampler2D(vb_id_buffer, SAMPLER_NEAREST_CLAMP), block + ivec2(i & 1, i >> 1), 0).xy;
+	}
+	uvec2 own = ids[(vb_pixel.x & 1) + (vb_pixel.y & 1) * 2];
+
+#ifdef MODE_VB_NORMALS
+	// Normal and roughness for the screen space effects that run before the lighting (no normal map).
+	vb_triangle(scene_data_block.data, instance_index, own.y);
+	vec3 n = normalize(normal_interp);
+	vec4 prev_clip = vb_prev_clip(scene_data_block.data, instance_index);
+	vec2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5 + 0.5;
+	float roughness = 0.5; // Not seen last frame (shortcut: a constant guess; upgrade when screen space reflections need better).
+	if (prev_clip.w > 0.0 && all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThan(prev_uv, vec2(1.0)))) {
+		roughness = texelFetch(sampler2D(vb_roughness_history, SAMPLER_NEAREST_CLAMP), ivec2(prev_uv / scene_data_block.data.screen_pixel_size), 0).r;
+	}
+	vb_normal_roughness_output = vec4(encode24(n) * 0.5 + 0.5, roughness * (127.0 / 255.0));
+	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_DYNAMIC)) {
+		vb_normal_roughness_output.w = 1.0 - vb_normal_roughness_output.w;
+	}
+#else
+	// Material code once per distinct triangle of this instance in the 2x2 block (uniform control flow:
+	// all lanes read the same IDs), keeping this pixel's triangle; then the lighting once.
+	bool kept = false;
+	for (int i = 0; i < 4; i++) {
+		if (ids[i].x != instance_index + 1u) {
+			continue;
+		}
+		bool seen = false;
+		for (int j = 0; j < i; j++) {
+			seen = seen || ids[j] == ids[i];
+		}
+		if (seen) {
+			continue;
+		}
+		vb_triangle(scene_data_block.data, instance_index, ids[i].y);
+		vb_material_pass = true;
+		fragment_shader(scene_data_block.data);
+		if (ids[i] == own || !kept) {
+			vb_save();
+			kept = true;
+		}
+	}
+	vb_material_pass = false;
+	vb_restore();
+	vb_motion(scene_data_block.data, instance_index);
 	fragment_shader(scene_data_block.data);
+	if (!gl_HelperInvocation) {
+		imageStore(vb_roughness_out, vb_pixel, vec4(vb_s_roughness, 0.0, 0.0, 0.0));
+	}
+#endif
+#else
+	fragment_shader(scene_data_block.data);
+#endif
 }

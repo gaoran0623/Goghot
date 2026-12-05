@@ -238,11 +238,12 @@ private:
 		RID classify_pipeline;
 		RD::FramebufferFormatID classify_framebuffer_format = RD::INVALID_FORMAT_ID;
 		bool frame_enabled = false; // Set before filling the render lists.
+		bool visibility = false; // This frame shades from the visibility buffer (else from the G-buffer).
 	} vb;
 
-	void _vb_ensure_buffers(const Ref<RenderSceneBuffersRD> &p_render_buffers);
-	void _vb_classify(const Ref<RenderSceneBuffersRD> &p_render_buffers);
-	void _vb_render_lighting(RenderDataRD *p_render_data, RID p_framebuffer, uint32_t p_color_pass_flags, RID p_render_pass_uniform_set, const SceneShaderForwardClustered::ShaderSpecialization &p_base_specialization);
+	void _vb_ensure_buffers(const Ref<RenderSceneBuffersRD> &p_render_buffers, bool p_visibility);
+	void _vb_classify(const Ref<RenderSceneBuffersRD> &p_render_buffers, bool p_visibility);
+	void _vb_render_lighting(RenderDataRD *p_render_data, RID p_framebuffer, uint32_t p_color_pass_flags, RID p_render_pass_uniform_set, const SceneShaderForwardClustered::ShaderSpecialization &p_base_specialization, SceneShaderForwardClustered::PipelineVersion p_version);
 
 	class GeometryInstanceForwardClustered;
 	void _cluster_lod_cut_free(ClusterLODCut &p_cut);
@@ -281,6 +282,7 @@ private:
 		PASS_MODE_DEPTH_MATERIAL,
 		PASS_MODE_SDF,
 		PASS_MODE_VB_GBUFFER,
+		PASS_MODE_VB_ID,
 		PASS_MODE_MAX
 	};
 
@@ -378,6 +380,8 @@ private:
 		SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR = (1 << 3),
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS = (1 << 4),
 	};
+
+	static constexpr uint32_t CLUSTER_DRAW_MARK = 0xFFFFFFFF; // See scene_forward_clustered_inc.glsl.
 
 	struct SceneState {
 		// This struct is loaded into Set 1 - Binding 1, populated at start of rendering a frame, must match with shader code
@@ -633,6 +637,7 @@ private:
 		bool uses_cluster_lod = false;
 		bool cluster_lod_active = false; // This frame: draw the cluster cut (else mesh LODs).
 		bool uses_vb = false; // Cluster LOD surface whose material the deferred lighting pass can shade.
+		bool uses_vb_visibility = false; // ... also from the visibility buffer (its buffers can be read as storage).
 		uint32_t color_pass_inclusion_mask = 0;
 
 		void *surface = nullptr;

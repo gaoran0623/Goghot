@@ -185,6 +185,10 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 
 #define INSTANCE_FLAGS_DYNAMIC (1 << 3)
 #define INSTANCE_FLAGS_NON_UNIFORM_SCALE (1 << 4)
+
+// In draw_call.multimesh_motion_vectors_current_offset of a cluster LOD draw (never a multimesh): the
+// draw's first instance is its triangle base, not an instance offset.
+#define CLUSTER_DRAW_MARK 0xFFFFFFFFu
 #define INSTANCE_FLAGS_USE_GI_BUFFERS (1 << 5)
 #define INSTANCE_FLAGS_USE_SDFGI (1 << 6)
 #define INSTANCE_FLAGS_USE_LIGHTMAP_CAPTURE (1 << 7)
