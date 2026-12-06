@@ -208,12 +208,13 @@ void vis_ray(uint i) {
 		return;
 	}
 	float len = v.o.w == 0.0 ? 1e5 : v.o.w;
-	vis_rays[i].d.w = trace_visible(v.o.xyz, v.d.xyz, len) > 0.5 ? 1.0 : 0.0;
+	float vis = trace_visible(v.o.xyz, v.d.xyz, len);
+	vis_rays[i].d.w = launch_mode.x == 2u ? vis : (vis > 0.5 ? 1.0 : 0.0); // 2: fraction (glass)
 }
 
 void main() {
 	uint ray_index = gl_LaunchIDEXT.x;
-	if (launch_mode.x == 1u) {
+	if (launch_mode.x == 1u || launch_mode.x == 2u) {
 		vis_ray(ray_index);
 		return;
 	}

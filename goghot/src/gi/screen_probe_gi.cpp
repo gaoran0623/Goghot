@@ -472,6 +472,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	const bool world_active = world_tracing && requested != TRACER_C && world.is_ready() && scene &&
 			world.update_scene(*scene, deformed_geometry, tier_b ? GIWorldTracer::TIER_B_VOXEL : GIWorldTracer::TIER_A_RT);
 	active_tier = !world_active ? TRACER_C : (tier_b ? TRACER_B : TRACER_A);
+	world_rays_ready = active_tier == TRACER_A;
 	if (world_active && tier_b) {
 		world.voxel_setup(cam.origin, CLAMP(voxel_resolution, 32, 256) & ~3, MAX(voxel_size, 0.01f), f.vox_origin);
 		f.vox_params[0] = CLAMP(voxel_resolution, 32, 256) & ~3;
@@ -893,6 +894,15 @@ Dictionary GoghotScreenProbeGI::get_stats() const {
 void GoghotScreenProbeGI::set_scene_snapshot(std::shared_ptr<const GISceneSnapshot> p_scene) {
 	std::lock_guard<std::mutex> lock(scene_mutex);
 	pending_scene = std::move(p_scene);
+}
+
+bool GoghotScreenProbeGI::trace_visibility(const RID &p_vis_rays, uint32_t p_count) {
+	if (!world_rays_ready || p_count == 0 || !frame_ubo.is_valid()) {
+		return false;
+	}
+	// The launch binds the whole tracer set; only the visibility rays are read and written in this mode.
+	world.trace(frame_ubo, probes, rays, counter, rays, refl_rays, ray_dirs, ao_rays, ray_hits, p_vis_rays, p_count, 2);
+	return true;
 }
 
 void GoghotScreenProbeGI::reset_history() {

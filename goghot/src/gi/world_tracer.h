@@ -57,6 +57,7 @@ public:
 	uint32_t light_count() const { return lights_used; }
 
 	// Traces rays[] entries with w == 0 (see gi_rt_raygen.glsl). p_ray_count = probes * 32.
+	// p_mode 1 / 2: p_vis_rays only (VisRay, gi_common.glsl), result 0 / 1 or the fraction passed (glass).
 	void trace(const godot::RID &p_frame_ubo, const godot::RID &p_probes, const godot::RID &p_rays, const godot::RID &p_counter, const godot::RID &p_fog_rays, const godot::RID &p_refl, const godot::RID &p_ray_dirs, const godot::RID &p_ao_rays, const godot::RID &p_ray_hits, const godot::RID &p_vis_rays, uint32_t p_ray_count, uint32_t p_mode = 0);
 	void resolve_cache(const godot::RID &p_frame_ubo);
 	// Tier B. voxel_setup() fills the clipmap placement (camera-centered, voxel snapped) for the UBO;

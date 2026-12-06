@@ -116,6 +116,7 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	int voxel_bounce_rays = 1; // measured: 4 doubles the cost for ~1% FLIP
 	int voxel_cache_max_frames = 4; // tier B: one bounce ray per voxel face; phase 7: 4 better than 8 in 12 of 16 scenes
 	int active_tier = TRACER_C;
+	bool world_rays_ready = false; // tier A traced this frame (trace_visibility)
 	float reflection_max_roughness = 0.7f;
 	int reflection_min_frames = 8; // measured: 4 flickers (2.1% of pixels), 12 lags
 	int reflection_max_frames = 32;
@@ -198,6 +199,11 @@ public:
 	godot::Ref<GoghotGIColorCapture> create_color_capture();
 	void set_scene_snapshot(std::shared_ptr<const GISceneSnapshot> p_scene); // any thread
 	bool is_world_tracer_supported() const { return world.is_ready(); }
+	// Visibility rays for other effects (strand hair) against this view's hardware ray tracing scene, on the
+	// render thread after this effect ran (PRE_OPAQUE). p_vis_rays: VisRay entries (gi_common.glsl); d.w gets
+	// the fraction of light passed. Returns false (nothing traced) when the view has no tier A world tracer.
+	bool has_world_rays() const { return world_rays_ready; }
+	bool trace_visibility(const godot::RID &p_vis_rays, uint32_t p_count);
 	void reset_history();
 
 #define GOGHOT_PROP(m_type, m_name)            \
