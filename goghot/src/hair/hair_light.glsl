@@ -15,6 +15,7 @@ layout(set = 0, binding = 2, std430) restrict readonly buffer PointInfo { uint p
 layout(set = 0, binding = 3, std430) restrict readonly buffer WorldPoints { vec4 world_pts[]; };
 layout(set = 0, binding = 4, std430) restrict readonly buffer Density { uint density[]; };
 layout(set = 0, binding = 5, std430) restrict writeonly buffer Lit { uvec2 lit[]; }; // packed half rgb
+layout(set = 0, binding = 6, std430) restrict readonly buffer VisRays { vec4 vis_rays[]; }; // origin, dir (w: light passed)
 
 float fibers_toward(vec3 p, vec3 dir, HairParams h) {
 	float vs = h.vox_origin.w;
@@ -126,6 +127,12 @@ void main() {
 	if (h.sun_dir.w > 0.0) {
 		vec3 L = normalize(h.sun_dir.xyz);
 		float n = fibers_toward(p, L, h);
+		// The scene's shadow (head, body, buildings), traced by Goghot GI.
+		float scene_vis = 1.0;
+		if ((h.info.w & HAIR_SCENE_SHADOW) != 0u) {
+			float v = vis_rays[i * 2u + 1u].w;
+			scene_vis = v < 0.0 ? 1.0 : v;
+		}
 		// Single scattering: only light that crossed no fiber; multiple scattering: forward scattered through
 		// the fibers, tinted by the fiber color each crossing (dual scattering's global term, simplified).
 		float direct_t = exp(-sigma * n);
@@ -134,7 +141,7 @@ void main() {
 		// Diffuse-like multiple scattering inside the hair (Kajiya-Kay wrap on the fiber).
 		float kajiya = sqrt(max(1.0 - dot(T, L) * dot(T, L), 0.0));
 		vec3 diffuse = base * kajiya * (1.0 / PI);
-		color += h.sun_color.rgb * (spec * direct_t + diffuse * ms_t);
+		color += h.sun_color.rgb * scene_vis * (spec * direct_t + diffuse * ms_t);
 	}
 	if ((h.info.w & 1u) != 0u) {
 		float n = fibers_toward(p, out_dir, h);

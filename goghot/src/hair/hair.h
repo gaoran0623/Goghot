@@ -35,6 +35,7 @@ struct HairFrameState {
 	float lod_target_width = 0.5f;
 	float lod_min_fraction = 0.1f;
 	bool cast_shadow = true;
+	uint64_t gi_effect_id = 0; // GoghotScreenProbeGI: the scene's shadow on the hair (hardware ray tracing)
 	bool has_sky = false;
 	bool has_sun = false;
 	godot::Vector3 sun_dir; // toward the light
@@ -66,6 +67,7 @@ public:
 		PASS_BIN,
 		PASS_RASTER,
 		PASS_SHADOW,
+		PASS_SUN_RAYS,
 		PASS_MAX,
 	};
 	enum Draw {
@@ -83,6 +85,7 @@ private:
 		float kept = 1.0f; // distance LOD: fraction of strands drawn last frame
 		godot::RID local_pts, pinfo, seg_point, world_pts, lit, density, guide_strands, children, child_of;
 		godot::RID world_prev; // last frame's world_pts (motion vectors)
+		godot::RID vis_rays; // sun shadow rays (VisRay per point, traced by Goghot GI)
 		godot::RID shadow_pts; // shadow proxy: points texture (SHADOW_TEX_WIDTH wide)
 		godot::PackedInt32Array shadow_segments; // first point of each segment
 		bool has_prev = false;
