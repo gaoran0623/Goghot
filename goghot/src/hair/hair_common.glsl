@@ -32,6 +32,7 @@ struct Frame {
 };
 
 #define FRAME_VELOCITY 1u // write motion vectors where the hair is mostly opaque
+#define FRAME_DEFERRED 2u // multisampled target: write the hair color (rgb, transmittance) for a later blend draw
 
 // Screen segment (prep pass output). a / b: pixel xy, linear view depth, fiber width in pixels.
 // c: packed half colors: x = A.rg, y = A.b | flags, z = B.rg, w = B.b | 0.

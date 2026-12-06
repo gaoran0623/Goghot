@@ -13,7 +13,7 @@ layout(set = 0, binding = 2, std430) restrict readonly buffer TileCount { uint t
 layout(set = 0, binding = 3, std430) restrict readonly buffer TileOffset { uint tile_offset[]; };
 layout(set = 0, binding = 4, std430) restrict readonly buffer TileEntries { uint entries[]; };
 layout(set = 0, binding = 5) uniform sampler2D depth_tex;
-layout(rgba16f, set = 0, binding = 6) uniform restrict image2D color_img;
+layout(rgba16f, set = 0, binding = 6) uniform restrict image2D color_img; // scene color, or the hair color (FRAME_DEFERRED)
 layout(r32f, set = 0, binding = 7) uniform restrict writeonly image2D hair_depth_img; // NDC depth, 0 = none
 layout(rg16f, set = 0, binding = 8) uniform restrict writeonly image2D velocity_img;
 
@@ -150,6 +150,10 @@ void main() {
 		if ((fr.caps.z & FRAME_VELOCITY) != 0u) {
 			imageStore(velocity_img, pix, vec4(solid_m, 0.0, 0.0));
 		}
+	}
+	if ((fr.caps.z & FRAME_DEFERRED) != 0u) {
+		imageStore(color_img, pix, vec4(acc, trans));
+		return;
 	}
 	vec4 scene = imageLoad(color_img, pix);
 	imageStore(color_img, pix, vec4(scene.rgb * trans + acc, scene.a));

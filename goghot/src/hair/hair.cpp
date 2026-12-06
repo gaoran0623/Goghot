@@ -13,6 +13,7 @@
 #include <godot_cpp/classes/environment.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/rd_pipeline_color_blend_state.hpp>
+#include <godot_cpp/classes/rd_pipeline_color_blend_state_attachment.hpp>
 #include <godot_cpp/classes/rd_pipeline_depth_stencil_state.hpp>
 #include <godot_cpp/classes/rd_pipeline_multisample_state.hpp>
 #include <godot_cpp/classes/rd_pipeline_rasterization_state.hpp>
@@ -39,9 +40,8 @@
 
 #include "hair/hair_bin.glsl.gen.h"
 #include "hair/hair_common.glsl.gen.h"
-#include "hair/hair_depth_copy.glsl.gen.h"
-#include "hair/hair_depth_frag.glsl.gen.h"
-#include "hair/hair_depth_vert.glsl.gen.h"
+#include "hair/hair_draw_frag.glsl.gen.h"
+#include "hair/hair_draw_vert.glsl.gen.h"
 #include "hair/hair_interp.glsl.gen.h"
 #include "hair/hair_light.glsl.gen.h"
 #include "hair/hair_prep.glsl.gen.h"
@@ -148,7 +148,7 @@ void GoghotHairEffect::_create_resources() {
 	if (rd == nullptr) {
 		return;
 	}
-	const char *bodies[PASS_MAX] = { HAIR_XFORM_GLSL, HAIR_INTERP_GLSL, HAIR_LIGHT_GLSL, HAIR_PREP_GLSL, HAIR_SCAN_GLSL, HAIR_BIN_GLSL, HAIR_RASTER_GLSL, HAIR_DEPTH_COPY_GLSL };
+	const char *bodies[PASS_MAX] = { HAIR_XFORM_GLSL, HAIR_INTERP_GLSL, HAIR_LIGHT_GLSL, HAIR_PREP_GLSL, HAIR_SCAN_GLSL, HAIR_BIN_GLSL, HAIR_RASTER_GLSL };
 	for (int i = 0; i < PASS_MAX; i++) {
 		Ref<RDShaderSource> src;
 		src.instantiate();
@@ -167,19 +167,20 @@ void GoghotHairEffect::_create_resources() {
 	ss.instantiate();
 	nearest_sampler = rd->sampler_create(ss);
 	frame_buf = rd->storage_buffer_create(sizeof(FrameGPU));
-	{
+	const char *draw_defines[DRAW_MAX] = { "MODE_DEPTH", "MODE_DEPTH_VELOCITY", "MODE_COMPOSITE" };
+	for (int i = 0; i < DRAW_MAX; i++) {
 		Ref<RDShaderSource> src;
 		src.instantiate();
-		src->set_stage_source(RD::SHADER_STAGE_VERTEX, String(HAIR_DEPTH_VERT_GLSL));
-		src->set_stage_source(RD::SHADER_STAGE_FRAGMENT, String(HAIR_DEPTH_FRAG_GLSL));
+		src->set_stage_source(RD::SHADER_STAGE_VERTEX, String(HAIR_DRAW_VERT_GLSL));
+		src->set_stage_source(RD::SHADER_STAGE_FRAGMENT, String("#version 450\n#define ") + draw_defines[i] + "\n" + String(HAIR_DRAW_FRAG_GLSL));
 		Ref<RDShaderSPIRV> spirv = rd->shader_compile_spirv_from_source(src);
 		String err = spirv->get_stage_compile_error(RD::SHADER_STAGE_VERTEX) + spirv->get_stage_compile_error(RD::SHADER_STAGE_FRAGMENT);
 		if (!err.is_empty()) {
-			UtilityFunctions::push_error("Goghot hair depth shader: ", err);
+			UtilityFunctions::push_error("Goghot hair draw shader ", i, ": ", err);
 			_free_resources();
 			return;
 		}
-		depth_write_shader = rd->shader_create_from_spirv(spirv);
+		draw_shaders[i] = rd->shader_create_from_spirv(spirv);
 	}
 	{
 		Ref<RDTextureFormat> tf;
@@ -221,19 +222,21 @@ void GoghotHairEffect::_free_resources() {
 		shaders[i] = RID();
 		pipelines[i] = RID();
 	}
-	for (auto &kv : depth_framebuffers) {
+	for (auto &kv : draw_framebuffers) {
 		if (rd->framebuffer_is_valid(kv.second)) {
 			rd->free_rid(kv.second);
 		}
 	}
-	depth_framebuffers.clear();
-	depth_write_pipelines.clear(); // freed with the shader
-	if (depth_write_shader.is_valid()) {
-		rd->free_rid(depth_write_shader);
+	draw_framebuffers.clear();
+	draw_pipelines.clear(); // freed with the shaders
+	for (int i = 0; i < DRAW_MAX; i++) {
+		if (draw_shaders[i].is_valid()) {
+			rd->free_rid(draw_shaders[i]);
+		}
+		draw_shaders[i] = RID();
 	}
-	depth_write_shader = RID();
 	prev_vp.clear();
-	for (RID *r : { &nearest_sampler, &params_buf, &frame_buf, &segs_buf, &tile_count, &tile_offset, &tile_cursor, &entries, &hair_depth, &dummy_velocity }) {
+	for (RID *r : { &nearest_sampler, &params_buf, &frame_buf, &segs_buf, &tile_count, &tile_offset, &tile_cursor, &entries, &hair_depth, &hair_color, &hair_velocity, &dummy_velocity }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 		}
@@ -606,8 +609,11 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 	f.depth_params[1] = proj.columns[3][2];
 	f.depth_params[2] = proj.columns[2][3];
 	f.depth_params[3] = proj.columns[3][3];
-	const bool has_velocity = rb->has_texture("render_buffers", "velocity");
-	f.caps[2] = has_velocity ? 1u : 0u;
+	// Multisampled: the engine resolves color, depth and velocity again after the transparent pass, so the hair is
+	// drawn into the multisampled targets instead of written into the resolved ones.
+	const bool msaa = rb->get_msaa_3d() != RenderingServer::VIEWPORT_MSAA_DISABLED;
+	const bool has_velocity = rb->has_texture("render_buffers", msaa ? "velocity_msaa" : "velocity");
+	f.caps[2] = (has_velocity ? 1u : 0u) | (msaa ? 2u : 0u);
 	f.cam_pos[0] = cam.origin.x;
 	f.cam_pos[1] = cam.origin.y;
 	f.cam_pos[2] = cam.origin.z;
@@ -684,22 +690,11 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 		rd->buffer_clear(it.g->density, 0, VOX * VOX * VOX * 4);
 	}
 
-	if (!hair_depth.is_valid() || hair_depth_size != size) {
-		if (hair_depth.is_valid()) {
-			rd->free_rid(hair_depth);
-		}
-		Ref<RDTextureFormat> tf;
-		tf.instantiate();
-		tf->set_format(RD::DATA_FORMAT_R32_SFLOAT);
-		tf->set_width(size.x);
-		tf->set_height(size.y);
-		tf->set_usage_bits(RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
-		Ref<RDTextureView> tv;
-		tv.instantiate();
-		hair_depth = rd->texture_create(tf, tv);
-		hair_depth_size = size;
-	}
+	_ensure_targets(size, msaa);
 	rd->texture_clear(hair_depth, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	if (msaa) {
+		rd->texture_clear(hair_color, Color(0, 0, 0, 1), 0, 1, 0, 1);
+	}
 	const RID color = rb->get_color_layer(0);
 	const RID depth = rb->get_depth_layer(0);
 	auto buf = [&](int b, const RID &r) { return make_u(RD::UNIFORM_TYPE_STORAGE_BUFFER, b, r); };
@@ -820,14 +815,31 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 		us.push_back(buf(3, tile_offset));
 		us.push_back(buf(4, entries));
 		us.push_back(make_u(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, nearest_sampler, depth));
-		us.push_back(make_u(RD::UNIFORM_TYPE_IMAGE, 6, color));
+		us.push_back(make_u(RD::UNIFORM_TYPE_IMAGE, 6, msaa ? hair_color : color));
 		us.push_back(make_u(RD::UNIFORM_TYPE_IMAGE, 7, hair_depth));
-		us.push_back(make_u(RD::UNIFORM_TYPE_IMAGE, 8, has_velocity ? rb->get_velocity_layer(0) : dummy_velocity));
+		us.push_back(make_u(RD::UNIFORM_TYPE_IMAGE, 8, !has_velocity ? dummy_velocity : msaa ? hair_velocity : rb->get_velocity_layer(0)));
 		dispatch(cl, PASS_RASTER, us, 0, 0);
 		rd->compute_list_dispatch(cl, uint32_t(tiles.x), uint32_t(tiles.y), 1);
 	}
 	rd->compute_list_end();
-	_write_depth(depth, size);
+	{
+		TypedArray<RID> atts;
+		TypedArray<RDUniform> us;
+		us.push_back(make_u(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, nearest_sampler, hair_depth));
+		if (msaa) {
+			TypedArray<RID> catts;
+			catts.push_back(rb->get_color_layer(0, true));
+			TypedArray<RDUniform> cus;
+			cus.push_back(make_u(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, nearest_sampler, hair_color));
+			_draw(DRAW_COMPOSITE, catts, cus);
+			if (has_velocity) {
+				atts.push_back(rb->get_velocity_layer(0, true));
+				us.push_back(make_u(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, nearest_sampler, hair_velocity));
+			}
+		}
+		atts.push_back(rb->get_depth_layer(0, msaa));
+		_draw(atts.size() > 1 ? DRAW_DEPTH_VELOCITY : DRAW_DEPTH, atts, us);
+	}
 	rd->capture_timestamp("goghot_hair_end");
 	// Positions of this frame become the previous ones (motion vectors of the next frame).
 	for (const Item &it : items) {
@@ -836,56 +848,96 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 	}
 }
 
-void GoghotHairEffect::_write_depth(const RID &p_depth, const Vector2i &p_size) {
-	Ref<RDTextureFormat> fmt = rd->texture_get_format(p_depth);
-	if (fmt.is_null()) {
-		return;
+void GoghotHairEffect::_ensure_targets(const Vector2i &p_size, bool p_msaa) {
+	auto make = [&](RID &r_tex, RD::DataFormat p_format) {
+		if (r_tex.is_valid()) {
+			rd->free_rid(r_tex);
+		}
+		Ref<RDTextureFormat> tf;
+		tf.instantiate();
+		tf->set_format(p_format);
+		tf->set_width(p_size.x);
+		tf->set_height(p_size.y);
+		tf->set_usage_bits(RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
+		Ref<RDTextureView> tv;
+		tv.instantiate();
+		r_tex = rd->texture_create(tf, tv);
+	};
+	if (!hair_depth.is_valid() || hair_depth_size != p_size) {
+		make(hair_depth, RD::DATA_FORMAT_R32_SFLOAT);
+		for (RID *r : { &hair_color, &hair_velocity }) {
+			if (r->is_valid()) {
+				rd->free_rid(*r);
+			}
+			*r = RID();
+		}
+		hair_depth_size = p_size;
 	}
-	if (fmt->get_format() == RD::DATA_FORMAT_R32_SFLOAT) {
-		TypedArray<RDUniform> us;
-		us.push_back(make_u(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, frame_buf));
-		us.push_back(make_u(RD::UNIFORM_TYPE_IMAGE, 1, hair_depth));
-		us.push_back(make_u(RD::UNIFORM_TYPE_IMAGE, 2, p_depth));
-		const int64_t cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, pipelines[PASS_DEPTH_COPY]);
-		rd->compute_list_bind_uniform_set(cl, UniformSetCacheRD::get_cache(shaders[PASS_DEPTH_COPY], 0, us), 0);
-		rd->compute_list_dispatch(cl, (p_size.x + 7) / 8, (p_size.y + 7) / 8, 1);
-		rd->compute_list_end();
-		return;
+	if (p_msaa && !hair_color.is_valid()) {
+		make(hair_color, RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
+		make(hair_velocity, RD::DATA_FORMAT_R16G16_SFLOAT);
 	}
-	RID &fb = depth_framebuffers[p_depth.get_id()];
+}
+
+void GoghotHairEffect::_draw(Draw p_draw, const TypedArray<RID> &p_attachments, const TypedArray<RDUniform> &p_uniforms) {
+	uint64_t key = 0xcbf29ce484222325ull;
+	for (int i = 0; i < p_attachments.size(); i++) {
+		key = (key ^ RID(p_attachments[i]).get_id()) * 0x100000001b3ull;
+	}
+	RID &fb = draw_framebuffers[key];
 	if (!fb.is_valid() || !rd->framebuffer_is_valid(fb)) {
-		TypedArray<RID> atts;
-		atts.push_back(p_depth);
-		fb = rd->framebuffer_create(atts);
+		fb = rd->framebuffer_create(p_attachments);
 		if (!fb.is_valid()) {
 			return;
 		}
 	}
 	const int64_t fb_format = rd->framebuffer_get_format(fb);
-	RID &pipe = depth_write_pipelines[fb_format];
+	RID &pipe = draw_pipelines[uint64_t(fb_format) * DRAW_MAX + p_draw];
 	if (!pipe.is_valid()) {
+		Ref<RDTextureFormat> first = rd->texture_get_format(p_attachments[0]);
 		Ref<RDPipelineRasterizationState> raster;
 		raster.instantiate();
 		Ref<RDPipelineMultisampleState> ms;
 		ms.instantiate();
+		ms->set_sample_count(first.is_valid() ? first->get_samples() : RD::TEXTURE_SAMPLES_1);
 		Ref<RDPipelineDepthStencilState> ds;
 		ds.instantiate();
-		ds->set_enable_depth_test(true);
-		ds->set_enable_depth_write(true);
-		ds->set_depth_compare_operator(RD::COMPARE_OP_GREATER_OR_EQUAL); // reverse Z: keep the nearer one
 		Ref<RDPipelineColorBlendState> blend;
 		blend.instantiate();
-		pipe = rd->render_pipeline_create(depth_write_shader, fb_format, -1, RD::RENDER_PRIMITIVE_TRIANGLES, raster, ms, ds, blend);
+		if (p_draw == DRAW_COMPOSITE) {
+			// Premultiplied hair over the scene: src * 1 + dst * transmittance, scene alpha kept.
+			Ref<RDPipelineColorBlendStateAttachment> a;
+			a.instantiate();
+			a->set_enable_blend(true);
+			a->set_src_color_blend_factor(RD::BLEND_FACTOR_ONE);
+			a->set_dst_color_blend_factor(RD::BLEND_FACTOR_SRC_ALPHA);
+			a->set_color_blend_op(RD::BLEND_OP_ADD);
+			a->set_src_alpha_blend_factor(RD::BLEND_FACTOR_ZERO);
+			a->set_dst_alpha_blend_factor(RD::BLEND_FACTOR_ONE);
+			a->set_alpha_blend_op(RD::BLEND_OP_ADD);
+			TypedArray<RDPipelineColorBlendStateAttachment> as;
+			as.push_back(a);
+			blend->set_attachments(as);
+		} else {
+			ds->set_enable_depth_test(true);
+			ds->set_enable_depth_write(true);
+			ds->set_depth_compare_operator(RD::COMPARE_OP_GREATER_OR_EQUAL); // reverse Z: keep the nearer one
+			if (p_draw == DRAW_DEPTH_VELOCITY) {
+				Ref<RDPipelineColorBlendStateAttachment> a;
+				a.instantiate();
+				TypedArray<RDPipelineColorBlendStateAttachment> as;
+				as.push_back(a);
+				blend->set_attachments(as);
+			}
+		}
+		pipe = rd->render_pipeline_create(draw_shaders[p_draw], fb_format, -1, RD::RENDER_PRIMITIVE_TRIANGLES, raster, ms, ds, blend);
 		if (!pipe.is_valid()) {
 			return;
 		}
 	}
-	TypedArray<RDUniform> us;
-	us.push_back(make_u(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, nearest_sampler, hair_depth));
 	const int64_t dl = rd->draw_list_begin(fb);
 	rd->draw_list_bind_render_pipeline(dl, pipe);
-	rd->draw_list_bind_uniform_set(dl, UniformSetCacheRD::get_cache(depth_write_shader, 0, us), 0);
+	rd->draw_list_bind_uniform_set(dl, UniformSetCacheRD::get_cache(draw_shaders[p_draw], 0, p_uniforms), 0);
 	rd->draw_list_draw(dl, false, 1, 3);
 	rd->draw_list_end();
 }
@@ -898,6 +950,10 @@ void GoghotHairEffect::_notification(int p_what) {
 
 GoghotHairEffect::GoghotHairEffect() {
 	set_effect_callback_type(EFFECT_CALLBACK_TYPE_POST_SKY);
+	// Multisampled: the raster tests against the resolved depth, which the engine resolves after the opaque pass
+	// only when an effect called there asks for it (the sky does not change depth).
+	set_extra_callback_types(1 << EFFECT_CALLBACK_TYPE_POST_OPAQUE);
+	set_access_resolved_depth(true);
 	_create_resources();
 }
 

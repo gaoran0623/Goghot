@@ -55,8 +55,13 @@ public:
 		PASS_SCAN,
 		PASS_BIN,
 		PASS_RASTER,
-		PASS_DEPTH_COPY,
 		PASS_MAX,
+	};
+	enum Draw {
+		DRAW_DEPTH,
+		DRAW_DEPTH_VELOCITY,
+		DRAW_COMPOSITE,
+		DRAW_MAX,
 	};
 
 private:
@@ -74,15 +79,16 @@ private:
 	godot::RID shaders[PASS_MAX];
 	godot::RID pipelines[PASS_MAX];
 	godot::RID nearest_sampler;
-	// Hair depth (R32F, NDC) and its write into the scene depth: a full screen draw (depth formats are not
-	// storage capable), or a compute copy when the scene depth is R32F (MSAA resolve).
-	godot::RID hair_depth, dummy_velocity;
+	// Hair depth (R32F, NDC) and color (multisampled targets only: rgb, transmittance) / velocity, drawn into the
+	// scene targets with full screen draws (depth formats and multisampled textures are not storage capable).
+	godot::RID hair_depth, hair_color, hair_velocity, dummy_velocity;
 	godot::Vector2i hair_depth_size;
-	godot::RID depth_write_shader;
-	std::unordered_map<int64_t, godot::RID> depth_write_pipelines; // by framebuffer format
-	std::unordered_map<uint64_t, godot::RID> depth_framebuffers; // by depth texture
+	godot::RID draw_shaders[DRAW_MAX];
+	std::unordered_map<uint64_t, godot::RID> draw_pipelines; // by framebuffer format and draw
+	std::unordered_map<uint64_t, godot::RID> draw_framebuffers; // by attachments
 	std::unordered_map<uint64_t, godot::Projection> prev_vp; // unjittered view_proj of the last frame, by render target
-	void _write_depth(const godot::RID &p_depth, const godot::Vector2i &p_size);
+	void _draw(Draw p_draw, const godot::TypedArray<godot::RID> &p_attachments, const godot::TypedArray<godot::RDUniform> &p_uniforms);
+	void _ensure_targets(const godot::Vector2i &p_size, bool p_msaa);
 	godot::RID params_buf, frame_buf, segs_buf, tile_count, tile_offset, tile_cursor, entries;
 	uint32_t params_cap = 0, segs_cap = 0, tiles_cap = 0, entries_cap = 0;
 	std::unordered_map<uint64_t, GPUHair> gpu; // by GoghotHair node id
