@@ -995,6 +995,37 @@ void GoghotGIScene::_poll_feed(Node *p_root) {
 	}
 }
 
+static bool _same_light(const GILight &a, const GILight &b) {
+	return a.type == b.type && a.vec == b.vec && a.spot_dir == b.spot_dir && a.area_a == b.area_a && a.area_b == b.area_b && a.spot_cos == b.spot_cos &&
+			a.spot_exp == b.spot_exp && a.color == b.color && a.range == b.range && a.attenuation == b.attenuation && a.shadow == b.shadow;
+}
+
+// How a node's freshly read output differs from its previous one: OUTPUT_MOVED = only transforms, bounds or
+// light parameters (patched into a copy of the last snapshot), OUTPUT_CHANGED = anything else.
+GoghotGIScene::OutputChange GoghotGIScene::_compare_output(const NodeOut &p_old, const GISceneSnapshot &p_new) {
+	if (!p_old.valid || p_old.meshes != p_new.meshes || p_old.instances.size() != p_new.instances.size() || p_old.lights.size() != p_new.lights.size()) {
+		return OUTPUT_CHANGED;
+	}
+	OutputChange r = OUTPUT_SAME;
+	for (size_t k = 0; k < p_new.instances.size(); k++) {
+		const GIInstance &a = p_old.instances[k].second;
+		const GIInstance &b = p_new.instances[k];
+		if (p_old.instances[k].first != p_new.meshes[b.mesh] || a.materials != b.materials || a.deformed != b.deformed || a.rs_instance != b.rs_instance ||
+				a.key != b.key || a.cast_shadow != b.cast_shadow || a.culled != b.culled) {
+			return OUTPUT_CHANGED;
+		}
+		if (a.xform != b.xform || a.aabb != b.aabb) {
+			r = OUTPUT_MOVED;
+		}
+	}
+	for (size_t k = 0; k < p_new.lights.size(); k++) {
+		if (!_same_light(p_old.lights[k], p_new.lights[k])) {
+			r = OUTPUT_MOVED;
+		}
+	}
+	return r;
+}
+
 void GoghotGIScene::update_now() {
 	if (gi.is_null() || !is_inside_tree()) {
 		return;
@@ -1032,7 +1063,10 @@ void GoghotGIScene::update_now() {
 		collect_scenario = w.is_valid() ? w->get_scenario() : RID();
 	}
 	_poll_feed(root);
-	if (tree_dirty || relevant_root != root->get_instance_id()) {
+	const bool full_walk = tree_dirty || relevant_root != root->get_instance_id();
+	bool structural = full_walk || !last_snap || last_snap_gi != gi.ptr();
+	std::vector<uint64_t> patched; // nodes whose transforms / lights changed, nothing else
+	if (full_walk) {
 		relevant_nodes.clear();
 		relevant_set.clear();
 		node_out.clear();
@@ -1050,6 +1084,7 @@ void GoghotGIScene::update_now() {
 				removed_ids.erase(id);
 				relevant_nodes[i] = relevant_nodes.back();
 				relevant_nodes.pop_back();
+				structural = true;
 			};
 			if (!removed_ids.empty() && removed_ids.count(id)) {
 				drop();
@@ -1084,6 +1119,9 @@ void GoghotGIScene::update_now() {
 				auto rit = node_records.find(id);
 				if (rit != node_records.end()) {
 					GIInstance &inst = o.instances[0].second;
+					if (inst.xform != move->xform) {
+						patched.push_back(id);
+					}
 					inst.xform = move->xform;
 					inst.aabb = move->xform.xform(rit->second.local_aabb);
 					if (inst.deformed) {
@@ -1099,6 +1137,9 @@ void GoghotGIScene::update_now() {
 					auto rit = node_records.find(id);
 					if (rit != node_records.end()) {
 						GIInstance &inst = o.instances[0].second;
+						if (inst.xform != x) {
+							patched.push_back(id);
+						}
 						inst.xform = x;
 						inst.aabb = x.xform(rit->second.local_aabb);
 						if (inst.deformed) {
@@ -1123,6 +1164,15 @@ void GoghotGIScene::update_now() {
 				collect_force_mm_refresh = feed_active && feed_dirty.count(id) > 0;
 				_collect_node(n, tmp, scratch_index);
 				collect_force_mm_refresh = false;
+				switch (_compare_output(o, tmp)) {
+					case OUTPUT_SAME:
+						break;
+					case OUTPUT_MOVED:
+						patched.push_back(id);
+						break;
+					default:
+						structural = true;
+				}
 				o.instances.clear();
 				o.meshes = tmp.meshes;
 				o.always = !tmp.lights.empty();
@@ -1143,25 +1193,51 @@ void GoghotGIScene::update_now() {
 				o.xform = x;
 				o.valid = true;
 			}
-			for (const auto &m : o.meshes) {
-				if (mesh_index.find(m->id) == mesh_index.end()) {
-					mesh_index[m->id] = uint32_t(snap->meshes.size());
-					snap->meshes.push_back(m);
-				}
-			}
-			for (const auto &pi : o.instances) {
-				snap->instances.push_back(pi.second);
-				snap->instances.back().mesh = mesh_index[pi.first->id];
-			}
-			snap->lights.insert(snap->lights.end(), o.lights.begin(), o.lights.end());
 			i++;
+		}
+	}
+	bool send = true;
+	if (!full_walk) {
+		if (structural) {
+			for (const uint64_t id : relevant_nodes) {
+				NodeOut &o = node_out[id];
+				o.snap_instance = uint32_t(snap->instances.size());
+				o.snap_light = uint32_t(snap->lights.size());
+				for (const auto &m : o.meshes) {
+					if (mesh_index.find(m->id) == mesh_index.end()) {
+						mesh_index[m->id] = uint32_t(snap->meshes.size());
+						snap->meshes.push_back(m);
+					}
+				}
+				for (const auto &pi : o.instances) {
+					snap->instances.push_back(pi.second);
+					snap->instances.back().mesh = mesh_index[pi.first->id];
+				}
+				snap->lights.insert(snap->lights.end(), o.lights.begin(), o.lights.end());
+			}
+		} else if (!patched.empty()) {
+			// Same structure as last_snap (same instances in the same order): copy it, patch the changed nodes.
+			snap = std::make_shared<GISceneSnapshot>(*last_snap);
+			for (const uint64_t id : patched) {
+				const NodeOut &o = node_out[id];
+				for (size_t k = 0; k < o.instances.size(); k++) {
+					GIInstance &dst = snap->instances[o.snap_instance + k];
+					const uint32_t mesh = dst.mesh; // canonical index, set when last_snap was built
+					dst = o.instances[k].second;
+					dst.mesh = mesh;
+				}
+				std::copy(o.lights.begin(), o.lights.end(), snap->lights.begin() + o.snap_light);
+			}
+		} else {
+			snap = last_snap;
+			send = false;
 		}
 	}
 	const uint64_t ph_nodes = Time::get_singleton()->get_ticks_usec();
 	nodes_ms = double(ph_nodes - t0) / 1000.0;
 	// Canonical mesh order (by id): the same set of meshes always gives the same order and hash, so the
 	// world tracer does not rebuild all geometry when only the scene tree order changed.
-	{
+	if (structural) {
 		std::vector<uint32_t> order(snap->meshes.size());
 		for (uint32_t i = 0; i < order.size(); i++) {
 			order[i] = i;
@@ -1178,21 +1254,23 @@ void GoghotGIScene::update_now() {
 			inst.mesh = remap[inst.mesh];
 		}
 	}
-	std::vector<uint64_t> deformed_ids;
-	for (const GIInstance &inst : snap->instances) {
-		if (inst.deformed) {
-			deformed_ids.push_back(inst.rs_instance.get_id());
+	if (structural) {
+		std::vector<uint64_t> deformed_ids;
+		for (const GIInstance &inst : snap->instances) {
+			if (inst.deformed) {
+				deformed_ids.push_back(inst.rs_instance.get_id());
+			}
 		}
+		std::sort(deformed_ids.begin(), deformed_ids.end());
+		uint64_t h = 1469598103934665603ull;
+		for (const auto &m : snap->meshes) {
+			h = (h ^ m->id) * 1099511628211ull;
+		}
+		for (const uint64_t id : deformed_ids) {
+			h = (h ^ (id * 31 + 7)) * 1099511628211ull;
+		}
+		snap->mesh_set_hash = h;
 	}
-	std::sort(deformed_ids.begin(), deformed_ids.end());
-	uint64_t h = 1469598103934665603ull;
-	for (const auto &m : snap->meshes) {
-		h = (h ^ m->id) * 1099511628211ull;
-	}
-	for (const uint64_t id : deformed_ids) {
-		h = (h ^ (id * 31 + 7)) * 1099511628211ull;
-	}
-	snap->mesh_set_hash = h;
 	Ref<Environment> env;
 	if (Viewport *vp = get_viewport()) {
 		if (Camera3D *cam = vp->get_camera_3d()) {
@@ -1202,11 +1280,21 @@ void GoghotGIScene::update_now() {
 			env = vp->find_world_3d()->get_environment();
 		}
 	}
-	if (env.is_valid() && env->is_volumetric_fog_enabled()) {
-		snap->fog_enabled = true;
-		snap->fog_length = env->get_volumetric_fog_length();
+	const bool fog = env.is_valid() && env->is_volumetric_fog_enabled();
+	const float fog_length = fog ? float(env->get_volumetric_fog_length()) : 0.0f;
+	if (snap->fog_enabled != fog || snap->fog_length != fog_length) {
+		if (snap == last_snap) {
+			snap = std::make_shared<GISceneSnapshot>(*last_snap);
+		}
+		snap->fog_enabled = fog;
+		snap->fog_length = fog_length;
+		send = true;
 	}
-	gi->set_scene_snapshot(snap);
+	if (send) {
+		gi->set_scene_snapshot(snap);
+	}
+	last_snap = snap;
+	last_snap_gi = gi.ptr();
 	collect_ms = double(Time::get_singleton()->get_ticks_usec() - t0) / 1000.0;
 }
 

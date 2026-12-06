@@ -251,8 +251,16 @@ protected:
 		uint32_t hot = 0; // frames left of per-frame reading after a motion
 		bool always = false;
 		bool valid = false;
+		uint32_t snap_instance = 0, snap_light = 0; // where its instances / lights start in last_snap
 	};
 	std::unordered_map<uint64_t, NodeOut> node_out;
+	// Last snapshot sent. When no node changed its structure (instance count, mesh, materials, flags),
+	// the next one is a copy with only the changed nodes' transforms / lights patched, or the same one
+	// when nothing changed (rebuilding all instances every frame cost ~1.4 ms with 12k instances).
+	enum OutputChange { OUTPUT_SAME, OUTPUT_MOVED, OUTPUT_CHANGED };
+	static OutputChange _compare_output(const NodeOut &p_old, const GISceneSnapshot &p_new);
+	std::shared_ptr<GISceneSnapshot> last_snap;
+	const void *last_snap_gi = nullptr;
 	GISceneSnapshot scratch_snap; // per node read scratch (reused)
 	std::unordered_map<uint64_t, uint32_t> scratch_index;
 	std::unordered_map<uint64_t, std::weak_ptr<const std::vector<GIMaterial>>> material_sets; // interned by content hash
