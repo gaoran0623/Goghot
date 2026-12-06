@@ -28,6 +28,7 @@ struct HairFrameState {
 	float shadow_density = 0.6f;
 	float ambient_occlusion = 1.0f;
 	int debug_view = 0;
+	int children_per_strand = 0;
 	bool has_sky = false;
 	bool has_sun = false;
 	godot::Vector3 sun_dir; // toward the light
@@ -45,6 +46,7 @@ class GoghotHairEffect : public godot::CompositorEffect {
 public:
 	enum Pass {
 		PASS_XFORM,
+		PASS_INTERP,
 		PASS_LIGHT,
 		PASS_PREP,
 		PASS_SCAN,
@@ -56,8 +58,8 @@ public:
 private:
 	struct GPUHair {
 		uint64_t version = 0;
-		uint32_t points = 0, segments = 0;
-		godot::RID local_pts, pinfo, seg_point, world_pts, lit, density;
+		uint32_t points = 0, segments = 0, guide_points = 0, child_points = 0;
+		godot::RID local_pts, pinfo, seg_point, world_pts, lit, density, guide_strands, children, child_of;
 	};
 
 	godot::RenderingDevice *rd = nullptr;
@@ -72,7 +74,10 @@ private:
 	void _create_resources();
 	void _free_resources();
 	void _free_gpu_hair(GPUHair &p_h);
-	bool _upload(GPUHair &p_h, const godot::Ref<GoghotHairData> &p_data);
+	bool _upload(GPUHair &p_h, const godot::Ref<GoghotHairData> &p_data, int p_children);
+	static uint64_t _version_key(const godot::Ref<GoghotHairData> &p_data, int p_children) {
+		return ((uint64_t(p_data->get_instance_id()) * 0x9E3779B97F4A7C15ull) ^ p_data->get_version()) + uint64_t(p_children) * 0xBF58476D1CE4E5B9ull;
+	}
 	void _ensure(godot::RID &p_buf, uint32_t &p_cap, uint32_t p_need, uint32_t p_stride);
 
 	static std::mutex states_mutex;
@@ -109,6 +114,7 @@ class GoghotHair : public godot::Node3D {
 	float shadow_density = 0.6f;
 	float ambient_occlusion = 1.0f;
 	int debug_view = 0;
+	int children_per_strand = 0; // child strands interpolated per guide strand (GPU)
 
 	godot::ObjectID light_id;
 	godot::ObjectID gi_id;
@@ -137,6 +143,8 @@ public:
 	float get_shadow_density() const { return shadow_density; }
 	void set_ambient_occlusion(float p_v) { ambient_occlusion = p_v; }
 	float get_ambient_occlusion() const { return ambient_occlusion; }
+	void set_children_per_strand(int p_v) { children_per_strand = p_v; }
+	int get_children_per_strand() const { return children_per_strand; }
 	void set_debug_view(int p_v) { debug_view = p_v; }
 	int get_debug_view() const { return debug_view; }
 	godot::Dictionary get_debug_info();

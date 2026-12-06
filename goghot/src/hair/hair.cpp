@@ -26,10 +26,12 @@
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/classes/world_environment.hpp>
 #include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/variant/vector3i.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include "hair/hair_bin.glsl.gen.h"
 #include "hair/hair_common.glsl.gen.h"
+#include "hair/hair_interp.glsl.gen.h"
 #include "hair/hair_light.glsl.gen.h"
 #include "hair/hair_prep.glsl.gen.h"
 #include "hair/hair_raster.glsl.gen.h"
@@ -131,7 +133,7 @@ void GoghotHairEffect::_create_resources() {
 	if (rd == nullptr) {
 		return;
 	}
-	const char *bodies[PASS_MAX] = { HAIR_XFORM_GLSL, HAIR_LIGHT_GLSL, HAIR_PREP_GLSL, HAIR_SCAN_GLSL, HAIR_BIN_GLSL, HAIR_RASTER_GLSL };
+	const char *bodies[PASS_MAX] = { HAIR_XFORM_GLSL, HAIR_INTERP_GLSL, HAIR_LIGHT_GLSL, HAIR_PREP_GLSL, HAIR_SCAN_GLSL, HAIR_BIN_GLSL, HAIR_RASTER_GLSL };
 	for (int i = 0; i < PASS_MAX; i++) {
 		Ref<RDShaderSource> src;
 		src.instantiate();
@@ -154,7 +156,7 @@ void GoghotHairEffect::_create_resources() {
 }
 
 void GoghotHairEffect::_free_gpu_hair(GPUHair &p_h) {
-	for (RID *r : { &p_h.local_pts, &p_h.pinfo, &p_h.seg_point, &p_h.world_pts, &p_h.lit, &p_h.density }) {
+	for (RID *r : { &p_h.local_pts, &p_h.pinfo, &p_h.seg_point, &p_h.world_pts, &p_h.lit, &p_h.density, &p_h.guide_strands, &p_h.children, &p_h.child_of }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 		}
@@ -200,7 +202,83 @@ void GoghotHairEffect::_ensure(RID &p_buf, uint32_t &p_cap, uint32_t p_need, uin
 	p_buf = rd->storage_buffer_create(p_cap * p_stride);
 }
 
-bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data) {
+// Children of each guide: two nearest guides by root position (uniform grid search), random barycentric
+// weights in the triangle of the three roots; children whose guides diverge follow their own guide instead.
+struct ChildGPU {
+	uint32_t guides[4];
+	float weights[4];
+	float offset[4];
+};
+static_assert(sizeof(ChildGPU) == 48, "Child layout");
+
+static void nearest_two(const std::vector<Vector3> &p_roots, std::vector<int> &r_nn) {
+	const int n = int(p_roots.size());
+	r_nn.assign(size_t(n) * 2, -1);
+	if (n < 3) {
+		return;
+	}
+	AABB box(p_roots[0], Vector3());
+	for (const Vector3 &r : p_roots) {
+		box.expand_to(r);
+	}
+	const float vol = MAX(box.size.x, 1e-4f) * MAX(box.size.y, 1e-4f) * MAX(box.size.z, 1e-4f);
+	const float cell = MAX(Math::pow(vol / float(n), 1.0f / 3.0f) * 2.0f, 1e-4f);
+	Vector3i dims = Vector3i(int(box.size.x / cell) + 1, int(box.size.y / cell) + 1, int(box.size.z / cell) + 1);
+	dims = Vector3i(MIN(dims.x, 256), MIN(dims.y, 256), MIN(dims.z, 256));
+	auto cell_of = [&](const Vector3 &p) {
+		Vector3 f = (p - box.position) / cell;
+		return Vector3i(CLAMP(int(f.x), 0, dims.x - 1), CLAMP(int(f.y), 0, dims.y - 1), CLAMP(int(f.z), 0, dims.z - 1));
+	};
+	std::vector<int> start(size_t(dims.x) * dims.y * dims.z + 1, 0);
+	std::vector<int> cell_idx(n);
+	for (int i = 0; i < n; i++) {
+		const Vector3i c = cell_of(p_roots[i]);
+		cell_idx[i] = c.x + dims.x * (c.y + dims.y * c.z);
+		start[cell_idx[i] + 1]++;
+	}
+	for (size_t i = 1; i < start.size(); i++) {
+		start[i] += start[i - 1];
+	}
+	std::vector<int> fill(start.begin(), start.end() - 1);
+	std::vector<int> sorted(n);
+	for (int i = 0; i < n; i++) {
+		sorted[fill[cell_idx[i]]++] = i;
+	}
+	for (int i = 0; i < n; i++) {
+		const Vector3i c = cell_of(p_roots[i]);
+		float best[2] = { 1e30f, 1e30f };
+		int bi[2] = { -1, -1 };
+		for (int radius = 1; radius <= 4 && bi[1] < 0; radius++) {
+			for (int z = MAX(c.z - radius, 0); z <= MIN(c.z + radius, dims.z - 1); z++) {
+				for (int y = MAX(c.y - radius, 0); y <= MIN(c.y + radius, dims.y - 1); y++) {
+					for (int x = MAX(c.x - radius, 0); x <= MIN(c.x + radius, dims.x - 1); x++) {
+						const int ci = x + dims.x * (y + dims.y * z);
+						for (int k = start[ci]; k < start[ci + 1]; k++) {
+							const int j = sorted[k];
+							if (j == i) {
+								continue;
+							}
+							const float d = p_roots[i].distance_squared_to(p_roots[j]);
+							if (d < best[0]) {
+								best[1] = best[0];
+								bi[1] = bi[0];
+								best[0] = d;
+								bi[0] = j;
+							} else if (d < best[1] && j != bi[0]) {
+								best[1] = d;
+								bi[1] = j;
+							}
+						}
+					}
+				}
+			}
+		}
+		r_nn[size_t(i) * 2 + 0] = bi[0];
+		r_nn[size_t(i) * 2 + 1] = bi[1];
+	}
+}
+
+bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data, int p_children) {
 	_free_gpu_hair(p_h);
 	if (p_data.is_null() || !p_data->is_valid()) {
 		return false;
@@ -209,48 +287,160 @@ bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data) 
 	const PackedInt32Array offs = p_data->get_strand_offsets();
 	const PackedFloat32Array widths = p_data->get_widths();
 	const int strands = p_data->get_strand_count();
-	const uint32_t np = uint32_t(pts.size());
-	const uint32_t ns = np - uint32_t(strands);
+	const uint32_t guide_points = uint32_t(pts.size());
+	const int per = CLAMP(p_children, 0, 16);
+
+	// Children (generated in local space, positions computed on the GPU every frame).
+	std::vector<ChildGPU> children;
+	std::vector<uint32_t> child_counts; // points per child
+	if (per > 0 && strands >= 3) {
+		std::vector<Vector3> roots(strands);
+		for (int s = 0; s < strands; s++) {
+			roots[s] = pts[offs[s]];
+		}
+		std::vector<int> nn;
+		nearest_two(roots, nn);
+		auto sample = [&](int g, float t) {
+			const int a = offs[g], n = offs[g + 1] - a;
+			const float f = t * float(n - 1);
+			const int i0 = MIN(int(f), n - 2);
+			return pts[a + i0].lerp(pts[a + i0 + 1], f - float(i0));
+		};
+		uint32_t next_point = guide_points;
+		uint64_t rng = 0x9E3779B97F4A7C15ull;
+		auto rnd = [&]() {
+			rng ^= rng << 13;
+			rng ^= rng >> 7;
+			rng ^= rng << 17;
+			return float(rng >> 40) / float(1 << 24);
+		};
+		children.reserve(size_t(strands) * per);
+		for (int g = 0; g < strands; g++) {
+			const int g1 = nn[size_t(g) * 2], g2 = nn[size_t(g) * 2 + 1];
+			if (g1 < 0 || g2 < 0) {
+				continue;
+			}
+			// Do the three guides stay together? Compare their spread along the strand with the root spread.
+			bool together = true;
+			for (int j : { g1, g2 }) {
+				const float root_d = roots[g].distance_to(roots[j]);
+				for (float t : { 0.25f, 0.5f, 0.75f, 1.0f }) {
+					if (sample(g, t).distance_to(sample(j, t)) > 3.0f * root_d + 0.005f) {
+						together = false;
+					}
+				}
+			}
+			const uint32_t n = uint32_t(offs[g + 1] - offs[g]);
+			for (int c = 0; c < per; c++) {
+				float r1 = rnd(), r2 = rnd();
+				if (r1 + r2 > 1.0f) {
+					r1 = 1.0f - r1;
+					r2 = 1.0f - r2;
+				}
+				const float w0 = 1.0f - r1 - r2;
+				ChildGPU ch = {};
+				ch.guides[0] = uint32_t(g);
+				ch.guides[1] = uint32_t(g1);
+				ch.guides[2] = uint32_t(g2);
+				ch.guides[3] = next_point;
+				if (together) {
+					ch.weights[0] = w0;
+					ch.weights[1] = r1;
+					ch.weights[2] = r2;
+				} else {
+					// Follow guide g, rooted inside half of the triangle around it.
+					const Vector3 off = ((roots[g1] - roots[g]) * r1 + (roots[g2] - roots[g]) * r2) * 0.5f;
+					ch.weights[0] = 1.0f;
+					ch.weights[3] = 1.0f;
+					ch.offset[0] = off.x;
+					ch.offset[1] = off.y;
+					ch.offset[2] = off.z;
+				}
+				children.push_back(ch);
+				child_counts.push_back(n);
+				next_point += n;
+			}
+		}
+	}
+	uint32_t child_points = 0;
+	for (uint32_t c : child_counts) {
+		child_points += c;
+	}
+	const uint32_t np = guide_points + child_points;
+	const uint32_t ns = np - uint32_t(strands) - uint32_t(children.size());
+
 	PackedFloat32Array local;
-	local.resize(int64_t(np) * 4);
+	local.resize(int64_t(guide_points) * 4);
 	PackedInt32Array pinfo;
 	pinfo.resize(np);
 	PackedInt32Array seg_point;
 	seg_point.resize(ns);
+	PackedInt32Array guide_strands;
+	guide_strands.resize(int64_t(strands) * 2);
+	PackedInt32Array child_of;
+	child_of.resize(MAX(child_points, 1u));
 	float *lp = local.ptrw();
 	int32_t *pi = pinfo.ptrw();
 	int32_t *sp = seg_point.ptrw();
 	uint32_t seg = 0;
+	// Point info + segments of a strand of n points starting at point a.
+	auto add_strand = [&](uint32_t a, uint32_t n) {
+		for (uint32_t i = a; i < a + n; i++) {
+			const float t = float(i - a) / float(n - 1);
+			uint32_t info = uint32_t(t * 65535.0f + 0.5f);
+			if (i == a) {
+				info |= 0x10000u;
+			}
+			if (i == a + n - 1) {
+				info |= 0x20000u;
+			} else {
+				const uint32_t flags = (i == a ? 1u : 0u) | (i == a + n - 2 ? 2u : 0u);
+				sp[seg++] = int32_t(i | (flags << 30));
+			}
+			pi[i] = int32_t(info);
+		}
+	};
 	for (int s = 0; s < strands; s++) {
 		const int a = offs[s], b = offs[s + 1];
+		guide_strands.set(s * 2, a);
+		guide_strands.set(s * 2 + 1, b - a);
 		for (int i = a; i < b; i++) {
 			const float t = float(i - a) / float(b - 1 - a);
 			lp[i * 4 + 0] = pts[i].x;
 			lp[i * 4 + 1] = pts[i].y;
 			lp[i * 4 + 2] = pts[i].z;
 			lp[i * 4 + 3] = widths.is_empty() ? Math::lerp(p_data->get_root_width(), p_data->get_tip_width(), t) : widths[i];
-			uint32_t info = uint32_t(t * 65535.0f + 0.5f);
-			if (i == a) {
-				info |= 0x10000u;
-			}
-			if (i == b - 1) {
-				info |= 0x20000u;
-			} else {
-				uint32_t flags = (i == a ? 1u : 0u) | (i == b - 2 ? 2u : 0u);
-				sp[seg++] = int32_t(uint32_t(i) | (flags << 30));
-			}
-			pi[i] = int32_t(info);
+		}
+		add_strand(uint32_t(a), uint32_t(b - a));
+	}
+	int32_t *co = child_of.ptrw();
+	for (size_t c = 0; c < children.size(); c++) {
+		add_strand(children[c].guides[3], child_counts[c]);
+		for (uint32_t k = 0; k < child_counts[c]; k++) {
+			co[children[c].guides[3] - guide_points + k] = int32_t(c);
 		}
 	}
+	PackedByteArray child_bytes;
+	child_bytes.resize(int64_t(MAX(children.size(), size_t(1))) * sizeof(ChildGPU));
+	child_bytes.fill(0);
+	if (!children.empty()) {
+		memcpy(child_bytes.ptrw(), children.data(), children.size() * sizeof(ChildGPU));
+	}
+
 	p_h.points = np;
+	p_h.guide_points = guide_points;
+	p_h.child_points = child_points;
 	p_h.segments = ns;
-	p_h.local_pts = rd->storage_buffer_create(np * 16, local.to_byte_array());
+	p_h.local_pts = rd->storage_buffer_create(guide_points * 16, local.to_byte_array());
 	p_h.pinfo = rd->storage_buffer_create(np * 4, pinfo.to_byte_array());
 	p_h.seg_point = rd->storage_buffer_create(ns * 4, seg_point.to_byte_array());
 	p_h.world_pts = rd->storage_buffer_create(np * 16);
 	p_h.lit = rd->storage_buffer_create(np * 8);
 	p_h.density = rd->storage_buffer_create(VOX * VOX * VOX * 4);
-	p_h.version = (uint64_t(p_data->get_instance_id()) * 0x9E3779B97F4A7C15ull) ^ p_data->get_version();
+	p_h.guide_strands = rd->storage_buffer_create(uint32_t(strands) * 8, guide_strands.to_byte_array());
+	p_h.children = rd->storage_buffer_create(uint32_t(child_bytes.size()), child_bytes);
+	p_h.child_of = rd->storage_buffer_create(uint32_t(child_of.size()) * 4, child_of.to_byte_array());
+	p_h.version = _version_key(p_data, per);
 	return true;
 }
 
@@ -293,8 +483,7 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 			continue;
 		}
 		GPUHair &g = gpu[s.node_id];
-		const uint64_t want = (uint64_t(s.data->get_instance_id()) * 0x9E3779B97F4A7C15ull) ^ s.data->get_version();
-		if (g.version != want && !_upload(g, s.data)) {
+		if (g.version != _version_key(s.data, CLAMP(s.children_per_strand, 0, 16)) && !_upload(g, s.data, s.children_per_strand)) {
 			continue;
 		}
 		items.push_back({ &s, &g, total_segs });
@@ -401,11 +590,12 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 	const RID color = rb->get_color_layer(0);
 	const RID depth = rb->get_depth_layer(0);
 	auto buf = [&](int b, const RID &r) { return make_u(RD::UNIFORM_TYPE_STORAGE_BUFFER, b, r); };
-	auto push = [&](int64_t cl, uint32_t hair) {
+	auto push = [&](int64_t cl, uint32_t hair, uint32_t extra = 0) {
 		PackedByteArray pc;
 		pc.resize(16);
 		pc.fill(0);
 		pc.encode_u32(0, hair);
+		pc.encode_u32(4, extra);
 		rd->compute_list_set_push_constant(cl, pc, pc.size());
 	};
 	auto dispatch = [&](int64_t cl, Pass pass, const TypedArray<RDUniform> &us, uint32_t x, uint32_t y) {
@@ -425,8 +615,27 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 			us.push_back(buf(3, g.world_pts));
 			us.push_back(buf(4, g.density));
 			dispatch(cl, PASS_XFORM, us, 0, 0);
-			push(cl, uint32_t(k));
-			rd->compute_list_dispatch(cl, (g.points + 63) / 64, 1, 1);
+			push(cl, uint32_t(k), g.guide_points);
+			rd->compute_list_dispatch(cl, (g.guide_points + 63) / 64, 1, 1);
+			rd->compute_list_add_barrier(cl);
+		}
+		if (g.child_points > 0) {
+			TypedArray<RDUniform> us;
+			us.push_back(buf(0, params_buf));
+			us.push_back(buf(1, g.guide_strands));
+			us.push_back(buf(2, g.children));
+			us.push_back(buf(3, g.child_of));
+			us.push_back(buf(4, g.world_pts));
+			us.push_back(buf(5, g.density));
+			dispatch(cl, PASS_INTERP, us, 0, 0);
+			PackedByteArray pc;
+			pc.resize(16);
+			pc.fill(0);
+			pc.encode_u32(0, uint32_t(k));
+			pc.encode_u32(4, g.child_points);
+			pc.encode_u32(8, g.guide_points);
+			rd->compute_list_set_push_constant(cl, pc, pc.size());
+			rd->compute_list_dispatch(cl, (g.child_points + 63) / 64, 1, 1);
 			rd->compute_list_add_barrier(cl);
 		}
 		{
@@ -590,6 +799,7 @@ void GoghotHair::_publish() {
 	s.shadow_density = shadow_density;
 	s.ambient_occlusion = ambient_occlusion;
 	s.debug_view = debug_view;
+	s.children_per_strand = children_per_strand;
 
 	Viewport *vp = get_viewport();
 	bool physical = false;
@@ -691,6 +901,7 @@ void GoghotHair::_bind_methods() {
 	HAIR_PROP(Variant::FLOAT, fiber_opacity, PROPERTY_HINT_RANGE, "0,1,0.01")
 	HAIR_PROP(Variant::FLOAT, shadow_density, PROPERTY_HINT_RANGE, "0,4,0.01")
 	HAIR_PROP(Variant::FLOAT, ambient_occlusion, PROPERTY_HINT_RANGE, "0,1,0.01")
+	HAIR_PROP(Variant::INT, children_per_strand, PROPERTY_HINT_RANGE, "0,16,1")
 	HAIR_PROP(Variant::INT, debug_view, PROPERTY_HINT_ENUM, "Off,Sun Transmittance,Sun Specular,Fibers To Sun")
 	ClassDB::bind_method(D_METHOD("get_debug_info"), &GoghotHair::get_debug_info);
 #undef HAIR_PROP

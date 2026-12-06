@@ -3,7 +3,7 @@ layout(local_size_x = 64) in;
 
 layout(push_constant, std430) uniform Push {
 	uint hair;
-	uint pad0, pad1, pad2;
+	uint pad0, pad1, pad2; // pad0: guide point count
 } pc;
 
 layout(set = 0, binding = 0, std430) restrict readonly buffer Params { HairParams hairs[]; };
@@ -15,7 +15,7 @@ layout(set = 0, binding = 4, std430) restrict buffer Density { uint density[]; }
 void main() {
 	HairParams h = hairs[pc.hair];
 	uint i = gl_GlobalInvocationID.x;
-	if (i >= h.info.x) {
+	if (i >= pc.pad0) { // guide points
 		return;
 	}
 	vec4 lp = local_pts[i];
