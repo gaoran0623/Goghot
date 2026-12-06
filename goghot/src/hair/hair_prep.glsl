@@ -3,7 +3,7 @@ layout(local_size_x = 64) in;
 
 layout(push_constant, std430) uniform Push {
 	uint hair;
-	uint pad0, pad1, pad2;
+	uint pad0, pad1, pad2; // pad0: 1 = prev_pts holds last frame's positions
 } pc;
 
 layout(set = 0, binding = 0, std430) restrict readonly buffer Params { HairParams hairs[]; };
@@ -14,6 +14,16 @@ layout(set = 0, binding = 4, std430) restrict readonly buffer Lit { uvec2 lit[];
 layout(set = 0, binding = 5, std430) restrict writeonly buffer Segs { Seg segs[]; };
 layout(set = 0, binding = 6, std430) restrict buffer TileCount { uint tile_count[]; };
 layout(set = 0, binding = 7, std430) restrict readonly buffer PointInfo { uint pinfo[]; };
+layout(set = 0, binding = 8, std430) restrict readonly buffer PrevPoints { vec4 prev_pts[]; }; // last frame's world_pts
+
+vec2 motion(uint i) {
+	vec4 c = fr.vp_nojitter * vec4(world_pts[i].xyz, 1.0);
+	vec4 p = fr.prev_vp_nojitter * vec4((pc.pad0 != 0u ? prev_pts[i] : world_pts[i]).xyz, 1.0);
+	if (c.w <= 1e-4 || p.w <= 1e-4) {
+		return vec2(0.0);
+	}
+	return (p.xy / p.w - c.xy / c.w) * 0.5;
+}
 
 bool project(vec4 wp, out vec4 s) {
 	vec4 clip = fr.view_proj * vec4(wp.xyz, 1.0);
@@ -60,6 +70,7 @@ void main() {
 	vec2 a_b = unpackHalf2x16(ca.y);
 	vec2 b_b = unpackHalf2x16(cb.y);
 	s.c = uvec4(ca.x, packHalf2x16(vec2(a_b.x, float(flags))), cb.x, packHalf2x16(vec2(b_b.x, h.shape.x)));
+	s.m = ok ? vec4(motion(i), motion(i + 1)) : vec4(0.0);
 	segs[h.info.z + j] = s;
 	if (!ok) {
 		return;

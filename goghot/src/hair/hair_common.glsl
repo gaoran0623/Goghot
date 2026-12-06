@@ -23,10 +23,15 @@ struct Frame {
 	mat4 view_proj; // world -> clip (Godot: NDC xy in -1..1 with uv = ndc * 0.5 + 0.5, reverse Z)
 	mat4 view; // world -> view
 	mat4 inv_proj; // NDC (xy, reverse Z depth) -> view
+	mat4 vp_nojitter; // view_proj without the TAA jitter (motion vectors)
+	mat4 prev_vp_nojitter; // the same, previous frame
+	vec4 depth_params; // proj[2][2], proj[3][2], proj[2][3], proj[3][3]: linear depth -> NDC depth
 	vec4 cam_pos; // xyz world camera position
 	ivec4 size; // x, y: internal size, z, w: tiles x, y
-	uvec4 caps; // x: tile entry capacity, y: total segments
+	uvec4 caps; // x: tile entry capacity, y: total segments, z: FRAME_* flags
 };
+
+#define FRAME_VELOCITY 1u // write motion vectors where the hair is mostly opaque
 
 // Screen segment (prep pass output). a / b: pixel xy, linear view depth, fiber width in pixels.
 // c: packed half colors: x = A.rg, y = A.b | flags, z = B.rg, w = B.b | 0.
@@ -34,6 +39,7 @@ struct Seg {
 	vec4 a;
 	vec4 b;
 	uvec4 c;
+	vec4 m; // motion vectors (previous uv - current uv, Godot's convention) at A (xy) and B (zw)
 };
 
 #define SEG_FIRST 1u // first segment of its strand: keep the cap at A

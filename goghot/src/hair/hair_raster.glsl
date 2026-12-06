@@ -14,6 +14,8 @@ layout(set = 0, binding = 3, std430) restrict readonly buffer TileOffset { uint 
 layout(set = 0, binding = 4, std430) restrict readonly buffer TileEntries { uint entries[]; };
 layout(set = 0, binding = 5) uniform sampler2D depth_tex;
 layout(rgba16f, set = 0, binding = 6) uniform restrict image2D color_img;
+layout(r32f, set = 0, binding = 7) uniform restrict writeonly image2D hair_depth_img; // NDC depth, 0 = none
+layout(rg16f, set = 0, binding = 8) uniform restrict writeonly image2D velocity_img;
 
 // Batch of the tile's segments, pre-digested for the per pixel test.
 struct LineSeg {
@@ -48,10 +50,12 @@ void main() {
 	float lz[LAYERS];
 	float la[LAYERS];
 	vec3 lc[LAYERS]; // premultiplied
+	vec2 lm[LAYERS]; // motion vectors
 	for (int k = 0; k < LAYERS; k++) {
 		lz[k] = 1e30;
 		la[k] = 0.0;
 		lc[k] = vec3(0.0);
+		lm[k] = vec2(0.0);
 	}
 	bool any_hit = false;
 
@@ -95,6 +99,8 @@ void main() {
 				continue;
 			}
 			uvec4 sc = segs[l.idx].c;
+			vec4 sm = segs[l.idx].m;
+			vec2 mv = mix(sm.xy, sm.zw, t);
 			vec2 b_b = unpackHalf2x16(sc.w);
 			float alpha = cov * b_b.y;
 			vec3 ca = vec3(unpackHalf2x16(sc.x), unpackHalf2x16(sc.y).x);
@@ -108,12 +114,15 @@ void main() {
 					float tz = lz[k];
 					float ta = la[k];
 					vec3 tc = lc[k];
+					vec2 tm = lm[k];
 					lz[k] = z;
 					la[k] = alpha;
 					lc[k] = c;
+					lm[k] = mv;
 					z = tz;
 					alpha = ta;
 					c = tc;
+					mv = tm;
 				}
 			}
 			lc[LAYERS - 1] += (1.0 - la[LAYERS - 1]) * c;
@@ -125,9 +134,22 @@ void main() {
 	}
 	vec3 acc = vec3(0.0);
 	float trans = 1.0;
+	float solid_z = -1.0; // depth / motion of the layer where the hair becomes mostly opaque
+	vec2 solid_m = vec2(0.0);
 	for (int k = 0; k < LAYERS; k++) {
 		acc += trans * lc[k];
 		trans *= 1.0 - la[k];
+		if (solid_z < 0.0 && trans <= 0.5 && lz[k] < 1e29) {
+			solid_z = lz[k];
+			solid_m = lm[k];
+		}
+	}
+	if (solid_z > 0.0) {
+		vec4 dp = fr.depth_params;
+		imageStore(hair_depth_img, pix, vec4((-dp.x * solid_z + dp.y) / (-dp.z * solid_z + dp.w)));
+		if ((fr.caps.z & FRAME_VELOCITY) != 0u) {
+			imageStore(velocity_img, pix, vec4(solid_m, 0.0, 0.0));
+		}
 	}
 	vec4 scene = imageLoad(color_img, pix);
 	imageStore(color_img, pix, vec4(scene.rgb * trans + acc, scene.a));

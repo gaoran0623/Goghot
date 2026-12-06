@@ -55,6 +55,7 @@ public:
 		PASS_SCAN,
 		PASS_BIN,
 		PASS_RASTER,
+		PASS_DEPTH_COPY,
 		PASS_MAX,
 	};
 
@@ -65,12 +66,23 @@ private:
 		float ref_width = 0.0f; // median fiber width (local)
 		float kept = 1.0f; // distance LOD: fraction of strands drawn last frame
 		godot::RID local_pts, pinfo, seg_point, world_pts, lit, density, guide_strands, children, child_of;
+		godot::RID world_prev; // last frame's world_pts (motion vectors)
+		bool has_prev = false;
 	};
 
 	godot::RenderingDevice *rd = nullptr;
 	godot::RID shaders[PASS_MAX];
 	godot::RID pipelines[PASS_MAX];
 	godot::RID nearest_sampler;
+	// Hair depth (R32F, NDC) and its write into the scene depth: a full screen draw (depth formats are not
+	// storage capable), or a compute copy when the scene depth is R32F (MSAA resolve).
+	godot::RID hair_depth, dummy_velocity;
+	godot::Vector2i hair_depth_size;
+	godot::RID depth_write_shader;
+	std::unordered_map<int64_t, godot::RID> depth_write_pipelines; // by framebuffer format
+	std::unordered_map<uint64_t, godot::RID> depth_framebuffers; // by depth texture
+	std::unordered_map<uint64_t, godot::Projection> prev_vp; // unjittered view_proj of the last frame, by render target
+	void _write_depth(const godot::RID &p_depth, const godot::Vector2i &p_size);
 	godot::RID params_buf, frame_buf, segs_buf, tile_count, tile_offset, tile_cursor, entries;
 	uint32_t params_cap = 0, segs_cap = 0, tiles_cap = 0, entries_cap = 0;
 	std::unordered_map<uint64_t, GPUHair> gpu; // by GoghotHair node id
