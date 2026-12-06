@@ -4,6 +4,8 @@
 
 #include <godot_cpp/classes/compositor_effect.hpp>
 #include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
+#include <godot_cpp/classes/texture2drd.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
@@ -32,12 +34,20 @@ struct HairFrameState {
 	bool lod_enabled = true;
 	float lod_target_width = 0.5f;
 	float lod_min_fraction = 0.1f;
+	bool cast_shadow = true;
 	bool has_sky = false;
 	bool has_sun = false;
 	godot::Vector3 sun_dir; // toward the light
 	godot::Color sun_color; // scene light units
 	godot::PackedColorArray sky_sh; // 9 coefficients or empty
 	godot::Color ambient; // used when sky_sh is empty
+};
+
+// Shadow proxy of one hair: the point texture written every frame and the segments of the proxy mesh.
+struct ShadowProxy {
+	godot::RID points; // RD texture
+	godot::PackedInt32Array segments; // first point of each segment
+	uint64_t serial = 0; // changes when points / segments are recreated
 };
 
 // Strand hair renderer: compute software raster with analytic coverage and multi-layer alpha blending,
@@ -55,6 +65,7 @@ public:
 		PASS_SCAN,
 		PASS_BIN,
 		PASS_RASTER,
+		PASS_SHADOW,
 		PASS_MAX,
 	};
 	enum Draw {
@@ -72,6 +83,8 @@ private:
 		float kept = 1.0f; // distance LOD: fraction of strands drawn last frame
 		godot::RID local_pts, pinfo, seg_point, world_pts, lit, density, guide_strands, children, child_of;
 		godot::RID world_prev; // last frame's world_pts (motion vectors)
+		godot::RID shadow_pts; // shadow proxy: points texture (SHADOW_TEX_WIDTH wide)
+		godot::PackedInt32Array shadow_segments; // first point of each segment
 		bool has_prev = false;
 	};
 
@@ -105,6 +118,12 @@ private:
 
 	static std::mutex states_mutex;
 	static std::vector<HairFrameState> states;
+	static std::unordered_map<uint64_t, ShadowProxy> shadow_proxies; // by node id
+	struct Retired {
+		godot::RID rid;
+		int frames;
+	};
+	std::vector<Retired> retired; // shadow point textures a proxy material may still sample
 
 protected:
 	static void _bind_methods() {}
@@ -114,6 +133,7 @@ public:
 	void _render_callback(int32_t p_effect_callback_type, godot::RenderData *p_render_data) override;
 
 	static void publish(const HairFrameState &p_state);
+	static bool get_shadow_proxy(uint64_t p_node_id, ShadowProxy &r_proxy);
 	static void remove(uint64_t p_node_id);
 	static godot::Ref<GoghotHairEffect> get_shared();
 	static void free_shared();
@@ -141,6 +161,15 @@ class GoghotHair : public godot::Node3D {
 	bool lod_enabled = true;
 	float lod_target_width = 0.5f; // px: thinner fibers are traded for fewer, wider ones
 	float lod_min_fraction = 0.1f;
+	bool cast_shadow = true;
+
+	// Shadow-only proxy mesh: the strands drawn into the engine's shadow maps (one frame behind the hair).
+	godot::RID shadow_instance, shadow_mesh;
+	godot::Ref<godot::ShaderMaterial> shadow_material;
+	godot::Ref<godot::Texture2DRD> shadow_texture;
+	uint64_t shadow_serial = 0;
+	void _update_shadow();
+	void _free_shadow();
 
 	godot::ObjectID light_id;
 	godot::ObjectID gi_id;
@@ -175,6 +204,8 @@ public:
 	float get_lod_target_width() const { return lod_target_width; }
 	void set_lod_min_fraction(float p_v) { lod_min_fraction = p_v; }
 	float get_lod_min_fraction() const { return lod_min_fraction; }
+	void set_cast_shadow(bool p_v) { cast_shadow = p_v; }
+	bool get_cast_shadow() const { return cast_shadow; }
 	void set_children_per_strand(int p_v) { children_per_strand = p_v; }
 	int get_children_per_strand() const { return children_per_strand; }
 	void set_debug_view(int p_v) { debug_view = p_v; }

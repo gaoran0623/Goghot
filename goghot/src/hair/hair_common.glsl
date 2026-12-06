@@ -4,6 +4,7 @@
 
 #define VOX 64 // hair density voxel grid (per hair, world aligned, covers the hair bounds)
 #define TILE 8 // raster tile (pixels); one workgroup per tile
+#define SHADOW_TEX_WIDTH 4096 // texels per row of the shadow proxy point texture
 #define MAX_TILES_PER_SEG 256
 #define DENSITY_SCALE 4096.0 // fixed point of the voxel density
 
