@@ -322,9 +322,17 @@ std::shared_ptr<const std::vector<GIMaterial>> GoghotGIScene::_materials_of(cons
 	v->reserve(p_cpu.surfaces.size());
 	for (const GIMeshCPU::Surface &surf : p_cpu.surfaces) {
 		Ref<Material> m = p_override;
-		if (m.is_null()) {
-			const MeshInstance3D *mi = Object::cast_to<MeshInstance3D>(p_geo);
-			m = mi ? mi->get_active_material(surf.source_surface) : p_mesh->surface_get_material(surf.source_surface);
+		const MeshInstance3D *mi = Object::cast_to<MeshInstance3D>(p_geo);
+		if (m.is_null() && mi) {
+			m = mi->get_material_override();
+			// The override list follows the mesh's surfaces through its change signal, which can come later
+			// (e.g. deferred from a loading thread): read it once it has caught up; records refresh anyway.
+			if (m.is_null() && int(surf.source_surface) < mi->get_surface_override_material_count()) {
+				m = mi->get_surface_override_material(surf.source_surface);
+			}
+		}
+		if (m.is_null() && int(surf.source_surface) < p_mesh->get_surface_count()) {
+			m = p_mesh->surface_get_material(surf.source_surface);
 		}
 		v->push_back(_material_cached(m));
 		if (v->back().capture && m.is_valid() && !captured.count(m->get_rid().get_id())) {

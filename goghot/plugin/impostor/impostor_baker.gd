@@ -59,7 +59,7 @@ static func _overrides(gi: GeometryInstance3D, mesh: Mesh) -> Array:
 	var out := []
 	for si in mesh.get_surface_count():
 		var m: Material = gi.material_override
-		if m == null and gi is MeshInstance3D:
+		if m == null and gi is MeshInstance3D and si < (gi as MeshInstance3D).get_surface_override_material_count():
 			m = (gi as MeshInstance3D).get_surface_override_material(si)
 		if m == null:
 			m = mesh.surface_get_material(si)
