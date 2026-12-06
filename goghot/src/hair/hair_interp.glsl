@@ -22,6 +22,7 @@ layout(set = 0, binding = 2, std430) restrict readonly buffer Children { Child c
 layout(set = 0, binding = 3, std430) restrict readonly buffer ChildOf { uint child_of[]; }; // child of each child point
 layout(set = 0, binding = 4, std430) restrict buffer WorldPoints { vec4 world_pts[]; };
 layout(set = 0, binding = 5, std430) restrict buffer Density { uint density[]; };
+layout(set = 0, binding = 6, std430) restrict readonly buffer PointInfo { uint pinfo[]; };
 
 vec4 guide_at(uint g, float t) {
 	uvec2 gs = guide_strands[g];
@@ -49,6 +50,10 @@ void main() {
 	}
 	HairParams h = hairs[pc.hair];
 	uint p = pc.guide_points + ci;
+	float fade = lod_fade(pinfo[p], h);
+	if (fade <= 0.0) {
+		return; // dropped by the distance LOD
+	}
 	Child c = children[child_of[ci]];
 	uint n = guide_strands[c.guides.x].y;
 	uint k = p - c.guides.w;
@@ -60,7 +65,7 @@ void main() {
 	}
 	vec3 q = child_point(c, k + 1u, n, basis).xyz;
 	float vs = h.vox_origin.w;
-	float amount = here.w * length(q - here.xyz) / (vs * vs);
+	float amount = here.w * h.lod.y * fade * length(q - here.xyz) / (vs * vs);
 	ivec3 v = voxel_of(0.5 * (here.xyz + q), h);
 	if (voxel_inside(v)) {
 		atomicAdd(density[voxel_index(v)], uint(amount * DENSITY_SCALE + 0.5));

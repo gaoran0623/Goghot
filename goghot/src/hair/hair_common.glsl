@@ -14,6 +14,7 @@ struct HairParams {
 	vec4 sun_dir; // xyz: direction toward the light (world), w: 1 = has light
 	vec4 sun_color; // rgb: light radiance scale (same units as the scene lights), w: unused
 	vec4 shape; // x: fiber opacity, y: shadow density (extinction per fiber crossed), z: ambient occlusion strength, w: width scale
+	vec4 lod; // x: strand rank threshold (kept fraction * 256), y: width factor of the kept strands
 	uvec4 info; // x: points, y: segments, z: first global segment, w: bit 0 has SH, bits 8+: debug view (1 sun transmittance, 2 sun specular, 3 fibers to sun)
 	vec4 sh[9]; // sky radiance L2 SH (linear, world), when info.w
 };
@@ -42,6 +43,7 @@ struct Seg {
 #define PINFO_FIRST 0x10000u
 #define PINFO_LAST 0x20000u
 #define PINFO_T_MASK 0xFFFFu // position along the strand, 0..65535
+#define PINFO_RANK_SHIFT 24 // bits 24..31: random strand rank for the distance LOD
 
 const float PI = 3.14159265359;
 
@@ -58,6 +60,12 @@ bool seg_touches_tile(vec4 a, vec4 b, ivec2 tile) {
 
 ivec3 voxel_of(vec3 world, HairParams h) {
 	return ivec3(floor((world - h.vox_origin.xyz) / h.vox_origin.w));
+}
+
+// Distance LOD: strands are kept in random rank order; the last one fades out (its width) as the threshold
+// passes it. 0 = dropped.
+float lod_fade(uint info, HairParams h) {
+	return clamp(h.lod.x - float(info >> PINFO_RANK_SHIFT), 0.0, 1.0);
 }
 
 bool voxel_inside(ivec3 v) {

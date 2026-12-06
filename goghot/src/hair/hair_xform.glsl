@@ -31,7 +31,7 @@ void main() {
 	}
 	vec3 q = (h.xform * vec4(local_pts[i + 1].xyz, 1.0)).xyz;
 	float vs = h.vox_origin.w;
-	float amount = width * length(q - p) / (vs * vs);
+	float amount = width * h.lod.y * lod_fade(info, h) * length(q - p) / (vs * vs);
 	ivec3 v = voxel_of(0.5 * (p + q), h);
 	if (voxel_inside(v)) {
 		atomicAdd(density[voxel_index(v)], uint(amount * DENSITY_SCALE + 0.5));

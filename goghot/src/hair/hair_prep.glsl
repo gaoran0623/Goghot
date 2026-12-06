@@ -13,6 +13,7 @@ layout(set = 0, binding = 3, std430) restrict readonly buffer WorldPoints { vec4
 layout(set = 0, binding = 4, std430) restrict readonly buffer Lit { uvec2 lit[]; };
 layout(set = 0, binding = 5, std430) restrict writeonly buffer Segs { Seg segs[]; };
 layout(set = 0, binding = 6, std430) restrict buffer TileCount { uint tile_count[]; };
+layout(set = 0, binding = 7, std430) restrict readonly buffer PointInfo { uint pinfo[]; };
 
 bool project(vec4 wp, out vec4 s) {
 	vec4 clip = fr.view_proj * vec4(wp.xyz, 1.0);
@@ -38,7 +39,10 @@ void main() {
 	uint i = sp & 0x3FFFFFFFu;
 	uint flags = sp >> 30;
 	Seg s;
-	bool ok = project(world_pts[i], s.a) && project(world_pts[i + 1], s.b);
+	float fade = lod_fade(pinfo[i], h);
+	bool ok = fade > 0.0 && project(world_pts[i], s.a) && project(world_pts[i + 1], s.b);
+	s.a.w *= h.lod.y * fade;
+	s.b.w *= h.lod.y * fade;
 	vec2 lo = min(s.a.xy, s.b.xy) - (max(s.a.w, s.b.w) * 0.5 + 1.0);
 	vec2 hi = max(s.a.xy, s.b.xy) + (max(s.a.w, s.b.w) * 0.5 + 1.0);
 	ok = ok && all(lessThan(lo, vec2(fr.size.xy))) && all(greaterThan(hi, vec2(0.0)));

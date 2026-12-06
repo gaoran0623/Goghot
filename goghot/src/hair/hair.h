@@ -29,6 +29,9 @@ struct HairFrameState {
 	float ambient_occlusion = 1.0f;
 	int debug_view = 0;
 	int children_per_strand = 0;
+	bool lod_enabled = true;
+	float lod_target_width = 0.5f;
+	float lod_min_fraction = 0.1f;
 	bool has_sky = false;
 	bool has_sun = false;
 	godot::Vector3 sun_dir; // toward the light
@@ -59,6 +62,8 @@ private:
 	struct GPUHair {
 		uint64_t version = 0;
 		uint32_t points = 0, segments = 0, guide_points = 0, child_points = 0;
+		float ref_width = 0.0f; // median fiber width (local)
+		float kept = 1.0f; // distance LOD: fraction of strands drawn last frame
 		godot::RID local_pts, pinfo, seg_point, world_pts, lit, density, guide_strands, children, child_of;
 	};
 
@@ -115,6 +120,9 @@ class GoghotHair : public godot::Node3D {
 	float ambient_occlusion = 1.0f;
 	int debug_view = 0;
 	int children_per_strand = 0; // child strands interpolated per guide strand (GPU)
+	bool lod_enabled = true;
+	float lod_target_width = 0.5f; // px: thinner fibers are traded for fewer, wider ones
+	float lod_min_fraction = 0.1f;
 
 	godot::ObjectID light_id;
 	godot::ObjectID gi_id;
@@ -143,6 +151,12 @@ public:
 	float get_shadow_density() const { return shadow_density; }
 	void set_ambient_occlusion(float p_v) { ambient_occlusion = p_v; }
 	float get_ambient_occlusion() const { return ambient_occlusion; }
+	void set_lod_enabled(bool p_v) { lod_enabled = p_v; }
+	bool get_lod_enabled() const { return lod_enabled; }
+	void set_lod_target_width(float p_v) { lod_target_width = p_v; }
+	float get_lod_target_width() const { return lod_target_width; }
+	void set_lod_min_fraction(float p_v) { lod_min_fraction = p_v; }
+	float get_lod_min_fraction() const { return lod_min_fraction; }
 	void set_children_per_strand(int p_v) { children_per_strand = p_v; }
 	int get_children_per_strand() const { return children_per_strand; }
 	void set_debug_view(int p_v) { debug_view = p_v; }

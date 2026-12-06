@@ -105,6 +105,9 @@ void main() {
 		return;
 	}
 	uint info = pinfo[i];
+	if (lod_fade(info, h) <= 0.0) {
+		return;
+	}
 	vec3 p = world_pts[i].xyz;
 	vec3 prev = (info & PINFO_FIRST) != 0u ? p : world_pts[i - 1].xyz;
 	vec3 next = (info & PINFO_LAST) != 0u ? p : world_pts[i + 1].xyz;

@@ -1,5 +1,7 @@
 #include "hair.h"
 
+#include <algorithm>
+
 #include "gi/gi_node.h"
 
 #include <godot_cpp/classes/camera3d.hpp>
@@ -55,10 +57,11 @@ struct HairParamsGPU {
 	float sun_dir[4];
 	float sun_color[4];
 	float shape[4];
+	float lod[4];
 	uint32_t info[4];
 	float sh[9][4];
 };
-static_assert(sizeof(HairParamsGPU) == 304, "HairParams layout");
+static_assert(sizeof(HairParamsGPU) == 320, "HairParams layout");
 
 struct FrameGPU {
 	float view_proj[16];
@@ -384,10 +387,14 @@ bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data, 
 	int32_t *sp = seg_point.ptrw();
 	uint32_t seg = 0;
 	// Point info + segments of a strand of n points starting at point a.
-	auto add_strand = [&](uint32_t a, uint32_t n) {
+	auto add_strand = [&](uint32_t a, uint32_t n, uint32_t strand) {
+		// Random rank (0..255) per strand: the distance LOD keeps the strands below a threshold.
+		uint64_t hsh = (uint64_t(strand) + 1u) * 0x9E3779B97F4A7C15ull;
+		hsh = (hsh ^ (hsh >> 31)) * 0xBF58476D1CE4E5B9ull;
+		const uint32_t rank = uint32_t(hsh >> 56);
 		for (uint32_t i = a; i < a + n; i++) {
 			const float t = float(i - a) / float(n - 1);
-			uint32_t info = uint32_t(t * 65535.0f + 0.5f);
+			uint32_t info = uint32_t(t * 65535.0f + 0.5f) | (rank << 24);
 			if (i == a) {
 				info |= 0x10000u;
 			}
@@ -411,11 +418,11 @@ bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data, 
 			lp[i * 4 + 2] = pts[i].z;
 			lp[i * 4 + 3] = widths.is_empty() ? Math::lerp(p_data->get_root_width(), p_data->get_tip_width(), t) : widths[i];
 		}
-		add_strand(uint32_t(a), uint32_t(b - a));
+		add_strand(uint32_t(a), uint32_t(b - a), uint32_t(s));
 	}
 	int32_t *co = child_of.ptrw();
 	for (size_t c = 0; c < children.size(); c++) {
-		add_strand(children[c].guides[3], child_counts[c]);
+		add_strand(children[c].guides[3], child_counts[c], uint32_t(strands) + uint32_t(c));
 		for (uint32_t k = 0; k < child_counts[c]; k++) {
 			co[children[c].guides[3] - guide_points + k] = int32_t(c);
 		}
@@ -440,6 +447,15 @@ bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data, 
 	p_h.guide_strands = rd->storage_buffer_create(uint32_t(strands) * 8, guide_strands.to_byte_array());
 	p_h.children = rd->storage_buffer_create(uint32_t(child_bytes.size()), child_bytes);
 	p_h.child_of = rd->storage_buffer_create(uint32_t(child_of.size()) * 4, child_of.to_byte_array());
+	{
+		// Typical fiber width (median), for the distance LOD.
+		std::vector<float> w(guide_points);
+		for (uint32_t i = 0; i < guide_points; i++) {
+			w[i] = lp[i * 4 + 3];
+		}
+		std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
+		p_h.ref_width = w.empty() ? 0.0f : w[w.size() / 2];
+	}
 	p_h.version = _version_key(p_data, per);
 	return true;
 }
@@ -570,6 +586,18 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 		p.shape[1] = MAX(s.shadow_density, 0.0f);
 		p.shape[2] = CLAMP(s.ambient_occlusion, 0.0f, 1.0f);
 		p.shape[3] = MAX(s.width_scale, 0.0f);
+		// Distance LOD: when fibers get thinner than lod_target_width pixels, keep fewer (random) strands and
+		// widen them by the same factor, so the hair's coverage stays the same.
+		float keep = 1.0f;
+		if (s.lod_enabled && s.lod_target_width > 0.0f) {
+			const float dist = MAX(cam.origin.distance_to(s.world_aabb.get_center()) - 0.5f * s.world_aabb.size.length(), 0.05f);
+			const float px_per_m = 0.5f * float(size.y) * Math::abs(proj.columns[1][1]) / dist; // Y may be flipped
+			const float w_px = items[k].g->ref_width * s.xform.basis.get_column(0).length() * s.width_scale * px_per_m;
+			keep = CLAMP(w_px / s.lod_target_width, CLAMP(s.lod_min_fraction, 1.0f / 256.0f, 1.0f), 1.0f);
+		}
+		p.lod[0] = keep * 256.0f;
+		p.lod[1] = 1.0f / keep;
+		items[k].g->kept = keep;
 		p.info[0] = items[k].g->points;
 		p.info[1] = items[k].g->segments;
 		p.info[2] = items[k].seg_base;
@@ -627,6 +655,7 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 			us.push_back(buf(3, g.child_of));
 			us.push_back(buf(4, g.world_pts));
 			us.push_back(buf(5, g.density));
+			us.push_back(buf(6, g.pinfo));
 			dispatch(cl, PASS_INTERP, us, 0, 0);
 			PackedByteArray pc;
 			pc.resize(16);
@@ -666,6 +695,7 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 			us.push_back(buf(4, g.lit));
 			us.push_back(buf(5, segs_buf));
 			us.push_back(buf(6, tile_count));
+			us.push_back(buf(7, g.pinfo));
 			dispatch(cl, PASS_PREP, us, 0, 0);
 			push(cl, uint32_t(k));
 			rd->compute_list_dispatch(cl, (g.segments + 63) / 64, 1, 1);
@@ -800,6 +830,9 @@ void GoghotHair::_publish() {
 	s.ambient_occlusion = ambient_occlusion;
 	s.debug_view = debug_view;
 	s.children_per_strand = children_per_strand;
+	s.lod_enabled = lod_enabled;
+	s.lod_target_width = lod_target_width;
+	s.lod_min_fraction = lod_min_fraction;
 
 	Viewport *vp = get_viewport();
 	bool physical = false;
@@ -902,6 +935,11 @@ void GoghotHair::_bind_methods() {
 	HAIR_PROP(Variant::FLOAT, shadow_density, PROPERTY_HINT_RANGE, "0,4,0.01")
 	HAIR_PROP(Variant::FLOAT, ambient_occlusion, PROPERTY_HINT_RANGE, "0,1,0.01")
 	HAIR_PROP(Variant::INT, children_per_strand, PROPERTY_HINT_RANGE, "0,16,1")
+	ADD_GROUP("Distance LOD", "lod_");
+	HAIR_PROP(Variant::BOOL, lod_enabled, PROPERTY_HINT_NONE, "")
+	HAIR_PROP(Variant::FLOAT, lod_target_width, PROPERTY_HINT_RANGE, "0.05,4,0.01,suffix:px")
+	HAIR_PROP(Variant::FLOAT, lod_min_fraction, PROPERTY_HINT_RANGE, "0.01,1,0.01")
+	ADD_GROUP("", "");
 	HAIR_PROP(Variant::INT, debug_view, PROPERTY_HINT_ENUM, "Off,Sun Transmittance,Sun Specular,Fibers To Sun")
 	ClassDB::bind_method(D_METHOD("get_debug_info"), &GoghotHair::get_debug_info);
 #undef HAIR_PROP
