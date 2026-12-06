@@ -9,6 +9,7 @@
 #include "gi/gi_scene.h"
 #include "gi/gi_server.h"
 #include "gi/screen_probe_gi.h"
+#include "hair/hair.h"
 
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
@@ -27,6 +28,9 @@ static void initialize_goghot(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(goghot::GoghotGIScene);
 	GDREGISTER_CLASS(goghot::GoghotGIDebug);
 	GDREGISTER_CLASS(goghot::PotatoEaterGI);
+	GDREGISTER_CLASS(goghot::GoghotHairData);
+	GDREGISTER_CLASS(goghot::GoghotHairEffect);
+	GDREGISTER_CLASS(goghot::GoghotHair);
 	GDREGISTER_INTERNAL_CLASS(goghot::GoghotGIServer);
 	gi_server = memnew(goghot::GoghotGIServer);
 	// The RenderingServer does not exist yet at this level: connected on the first main loop iteration.
@@ -41,6 +45,7 @@ static void uninitialize_goghot(ModuleInitializationLevel p_level) {
 	if (rs && rs->is_connected("frame_pre_draw", callable_mp(gi_server, &goghot::GoghotGIServer::tick))) {
 		rs->disconnect("frame_pre_draw", callable_mp(gi_server, &goghot::GoghotGIServer::tick));
 	}
+	goghot::GoghotHairEffect::free_shared();
 	gi_server->shutdown();
 	memdelete(gi_server);
 	gi_server = nullptr;

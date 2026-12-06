@@ -1,0 +1,69 @@
+// Goghot strand hair: shared declarations. Prepended to every hair_*.glsl pass at shader creation.
+// Layouts must match GoghotHairEffect (hair.cpp).
+#version 450
+
+#define VOX 64 // hair density voxel grid (per hair, world aligned, covers the hair bounds)
+#define TILE 8 // raster tile (pixels); one workgroup per tile
+#define MAX_TILES_PER_SEG 256
+#define DENSITY_SCALE 4096.0 // fixed point of the voxel density
+
+struct HairParams {
+	mat4 xform; // hair local -> world
+	vec4 vox_origin; // xyz: world position of voxel (0,0,0) corner, w: voxel size (m)
+	vec4 base_color; // linear rgb, w: roughness
+	vec4 sun_dir; // xyz: direction toward the light (world), w: 1 = has light
+	vec4 sun_color; // rgb: light radiance scale (same units as the scene lights), w: unused
+	vec4 shape; // x: fiber opacity, y: shadow density (extinction per fiber crossed), z: ambient occlusion strength, w: width scale
+	uvec4 info; // x: points, y: segments, z: first global segment, w: bit 0 has SH, bits 8+: debug view (1 sun transmittance, 2 sun specular, 3 fibers to sun)
+	vec4 sh[9]; // sky radiance L2 SH (linear, world), when info.w
+};
+
+struct Frame {
+	mat4 view_proj; // world -> clip (Godot: NDC xy in -1..1 with uv = ndc * 0.5 + 0.5, reverse Z)
+	mat4 view; // world -> view
+	mat4 inv_proj; // NDC (xy, reverse Z depth) -> view
+	vec4 cam_pos; // xyz world camera position
+	ivec4 size; // x, y: internal size, z, w: tiles x, y
+	uvec4 caps; // x: tile entry capacity, y: total segments
+};
+
+// Screen segment (prep pass output). a / b: pixel xy, linear view depth, fiber width in pixels.
+// c: packed half colors: x = A.rg, y = A.b | flags, z = B.rg, w = B.b | 0.
+struct Seg {
+	vec4 a;
+	vec4 b;
+	uvec4 c;
+};
+
+#define SEG_FIRST 1u // first segment of its strand: keep the cap at A
+#define SEG_LAST 2u // last segment: keep the cap at B
+#define SEG_CULLED 4u
+
+#define PINFO_FIRST 0x10000u
+#define PINFO_LAST 0x20000u
+#define PINFO_T_MASK 0xFFFFu // position along the strand, 0..65535
+
+const float PI = 3.14159265359;
+
+// Does the segment (with its half width + the 1 px filter) touch the tile? Distance from the tile center
+// to the segment against the tile's half diagonal.
+bool seg_touches_tile(vec4 a, vec4 b, ivec2 tile) {
+	vec2 c = (vec2(tile) + 0.5) * float(TILE);
+	vec2 ab = b.xy - a.xy;
+	float len2 = dot(ab, ab);
+	float t = len2 > 1e-8 ? clamp(dot(c - a.xy, ab) / len2, 0.0, 1.0) : 0.0;
+	float d = length(c - (a.xy + ab * t));
+	return d <= 0.7072 * float(TILE) + 0.5 * max(a.w, b.w) + 1.0;
+}
+
+ivec3 voxel_of(vec3 world, HairParams h) {
+	return ivec3(floor((world - h.vox_origin.xyz) / h.vox_origin.w));
+}
+
+bool voxel_inside(ivec3 v) {
+	return all(greaterThanEqual(v, ivec3(0))) && all(lessThan(v, ivec3(VOX)));
+}
+
+uint voxel_index(ivec3 v) {
+	return uint(v.x + VOX * (v.y + VOX * v.z));
+}

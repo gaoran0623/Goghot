@@ -1,0 +1,147 @@
+#pragma once
+
+#include "hair_data.h"
+
+#include <godot_cpp/classes/compositor_effect.hpp>
+#include <godot_cpp/classes/node3d.hpp>
+#include <godot_cpp/classes/rendering_device.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/packed_color_array.hpp>
+
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace goghot {
+
+// What the render thread needs of one hair this frame (published by GoghotHair on the main thread).
+struct HairFrameState {
+	uint64_t node_id = 0;
+	godot::Ref<GoghotHairData> data;
+	godot::Transform3D xform;
+	godot::AABB world_aabb;
+	godot::Color base_color;
+	float roughness = 0.35f;
+	float width_scale = 1.0f;
+	float fiber_opacity = 1.0f;
+	float shadow_density = 0.6f;
+	float ambient_occlusion = 1.0f;
+	int debug_view = 0;
+	bool has_sky = false;
+	bool has_sun = false;
+	godot::Vector3 sun_dir; // toward the light
+	godot::Color sun_color; // scene light units
+	godot::PackedColorArray sky_sh; // 9 coefficients or empty
+	godot::Color ambient; // used when sky_sh is empty
+};
+
+// Strand hair renderer: compute software raster with analytic coverage and multi-layer alpha blending,
+// composited over the opaque scene before transparent objects (POST_SKY). Renders every GoghotHair of the
+// world; GoghotHair nodes add the shared instance to the active camera's compositor.
+class GoghotHairEffect : public godot::CompositorEffect {
+	GDCLASS(GoghotHairEffect, godot::CompositorEffect);
+
+public:
+	enum Pass {
+		PASS_XFORM,
+		PASS_LIGHT,
+		PASS_PREP,
+		PASS_SCAN,
+		PASS_BIN,
+		PASS_RASTER,
+		PASS_MAX,
+	};
+
+private:
+	struct GPUHair {
+		uint64_t version = 0;
+		uint32_t points = 0, segments = 0;
+		godot::RID local_pts, pinfo, seg_point, world_pts, lit, density;
+	};
+
+	godot::RenderingDevice *rd = nullptr;
+	godot::RID shaders[PASS_MAX];
+	godot::RID pipelines[PASS_MAX];
+	godot::RID nearest_sampler;
+	godot::RID params_buf, frame_buf, segs_buf, tile_count, tile_offset, tile_cursor, entries;
+	uint32_t params_cap = 0, segs_cap = 0, tiles_cap = 0, entries_cap = 0;
+	std::unordered_map<uint64_t, GPUHair> gpu; // by GoghotHair node id
+	bool ready = false;
+
+	void _create_resources();
+	void _free_resources();
+	void _free_gpu_hair(GPUHair &p_h);
+	bool _upload(GPUHair &p_h, const godot::Ref<GoghotHairData> &p_data);
+	void _ensure(godot::RID &p_buf, uint32_t &p_cap, uint32_t p_need, uint32_t p_stride);
+
+	static std::mutex states_mutex;
+	static std::vector<HairFrameState> states;
+
+protected:
+	static void _bind_methods() {}
+	void _notification(int p_what);
+
+public:
+	void _render_callback(int32_t p_effect_callback_type, godot::RenderData *p_render_data) override;
+
+	static void publish(const HairFrameState &p_state);
+	static void remove(uint64_t p_node_id);
+	static godot::Ref<GoghotHairEffect> get_shared();
+	static void free_shared();
+
+	GoghotHairEffect();
+	~GoghotHairEffect();
+};
+
+// Strand hair. Strands come from `data` (GoghotHairData: load_ghair, generate_test, or set in the editor)
+// in this node's local space; attach the node to the head (e.g. under a BoneAttachment3D).
+// Lighting: the first visible DirectionalLight3D of the scene and the sky ambient of Goghot GI (or the
+// Environment's ambient color), self shadowing from the hair's own density.
+class GoghotHair : public godot::Node3D {
+	GDCLASS(GoghotHair, godot::Node3D);
+
+	godot::Ref<GoghotHairData> data;
+	godot::Color base_color = godot::Color(0.28f, 0.17f, 0.09f);
+	float roughness = 0.35f;
+	float width_scale = 1.0f;
+	float fiber_opacity = 1.0f;
+	float shadow_density = 0.6f;
+	float ambient_occlusion = 1.0f;
+	int debug_view = 0;
+
+	godot::ObjectID light_id;
+	godot::ObjectID gi_id;
+	uint64_t light_search_usec = 0;
+	uint64_t gi_search_usec = 0;
+	HairFrameState last_state;
+	void _publish();
+	void _attach_effect();
+
+protected:
+	static void _bind_methods();
+	void _notification(int p_what);
+
+public:
+	void set_data(const godot::Ref<GoghotHairData> &p_data) { data = p_data; }
+	godot::Ref<GoghotHairData> get_data() const { return data; }
+	void set_base_color(const godot::Color &p_c) { base_color = p_c; }
+	godot::Color get_base_color() const { return base_color; }
+	void set_roughness(float p_v) { roughness = p_v; }
+	float get_roughness() const { return roughness; }
+	void set_width_scale(float p_v) { width_scale = p_v; }
+	float get_width_scale() const { return width_scale; }
+	void set_fiber_opacity(float p_v) { fiber_opacity = p_v; }
+	float get_fiber_opacity() const { return fiber_opacity; }
+	void set_shadow_density(float p_v) { shadow_density = p_v; }
+	float get_shadow_density() const { return shadow_density; }
+	void set_ambient_occlusion(float p_v) { ambient_occlusion = p_v; }
+	float get_ambient_occlusion() const { return ambient_occlusion; }
+	void set_debug_view(int p_v) { debug_view = p_v; }
+	int get_debug_view() const { return debug_view; }
+	godot::Dictionary get_debug_info();
+
+	GoghotHair();
+};
+
+} // namespace goghot

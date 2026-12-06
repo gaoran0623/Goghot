@@ -1,0 +1,699 @@
+#include "hair.h"
+
+#include "gi/gi_node.h"
+
+#include <godot_cpp/classes/camera3d.hpp>
+#include <godot_cpp/classes/camera_attributes.hpp>
+#include <godot_cpp/classes/camera_attributes_physical.hpp>
+#include <godot_cpp/classes/compositor.hpp>
+#include <godot_cpp/classes/directional_light3d.hpp>
+#include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/environment.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/rd_sampler_state.hpp>
+#include <godot_cpp/classes/rd_shader_source.hpp>
+#include <godot_cpp/classes/rd_shader_spirv.hpp>
+#include <godot_cpp/classes/rd_uniform.hpp>
+#include <godot_cpp/classes/render_data.hpp>
+#include <godot_cpp/classes/render_scene_buffers_rd.hpp>
+#include <godot_cpp/classes/render_scene_data.hpp>
+#include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/scene_tree.hpp>
+#include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/classes/uniform_set_cache_rd.hpp>
+#include <godot_cpp/classes/viewport.hpp>
+#include <godot_cpp/classes/window.hpp>
+#include <godot_cpp/classes/world3d.hpp>
+#include <godot_cpp/classes/world_environment.hpp>
+#include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
+
+#include "hair/hair_bin.glsl.gen.h"
+#include "hair/hair_common.glsl.gen.h"
+#include "hair/hair_light.glsl.gen.h"
+#include "hair/hair_prep.glsl.gen.h"
+#include "hair/hair_raster.glsl.gen.h"
+#include "hair/hair_scan.glsl.gen.h"
+#include "hair/hair_xform.glsl.gen.h"
+
+using namespace godot;
+using RD = RenderingDevice;
+
+namespace goghot {
+
+static constexpr double Math_PI_CONST = 3.14159265358979323846;
+static constexpr int VOX = 64; // hair_common.glsl
+static constexpr int TILE = 8;
+
+// Layouts of hair_common.glsl (std430).
+struct HairParamsGPU {
+	float xform[16];
+	float vox_origin[4];
+	float base_color[4];
+	float sun_dir[4];
+	float sun_color[4];
+	float shape[4];
+	uint32_t info[4];
+	float sh[9][4];
+};
+static_assert(sizeof(HairParamsGPU) == 304, "HairParams layout");
+
+struct FrameGPU {
+	float view_proj[16];
+	float view[16];
+	float inv_proj[16];
+	float cam_pos[4];
+	int32_t size[4];
+	uint32_t caps[4];
+};
+static_assert(sizeof(FrameGPU) == 240, "Frame layout");
+
+static void store_m(const Projection &p_m, float *r_out) {
+	for (int c = 0; c < 4; c++) {
+		for (int r = 0; r < 4; r++) {
+			r_out[c * 4 + r] = p_m.columns[c][r];
+		}
+	}
+}
+
+static Ref<RDUniform> make_u(RD::UniformType p_type, int p_binding, const RID &p_a, const RID &p_b = RID()) {
+	Ref<RDUniform> u;
+	u.instantiate();
+	u->set_uniform_type(p_type);
+	u->set_binding(p_binding);
+	u->add_id(p_a);
+	if (p_b.is_valid()) {
+		u->add_id(p_b);
+	}
+	return u;
+}
+
+std::mutex GoghotHairEffect::states_mutex;
+std::vector<HairFrameState> GoghotHairEffect::states;
+static Ref<GoghotHairEffect> shared_effect;
+
+void GoghotHairEffect::publish(const HairFrameState &p_state) {
+	std::lock_guard<std::mutex> lock(states_mutex);
+	for (HairFrameState &s : states) {
+		if (s.node_id == p_state.node_id) {
+			s = p_state;
+			return;
+		}
+	}
+	states.push_back(p_state);
+}
+
+void GoghotHairEffect::remove(uint64_t p_node_id) {
+	std::lock_guard<std::mutex> lock(states_mutex);
+	for (size_t i = 0; i < states.size(); i++) {
+		if (states[i].node_id == p_node_id) {
+			states.erase(states.begin() + i);
+			return;
+		}
+	}
+}
+
+Ref<GoghotHairEffect> GoghotHairEffect::get_shared() {
+	if (shared_effect.is_null()) {
+		shared_effect.instantiate();
+	}
+	return shared_effect;
+}
+
+void GoghotHairEffect::free_shared() {
+	shared_effect.unref();
+	std::lock_guard<std::mutex> lock(states_mutex);
+	states.clear();
+}
+
+void GoghotHairEffect::_create_resources() {
+	rd = RenderingServer::get_singleton()->get_rendering_device();
+	if (rd == nullptr) {
+		return;
+	}
+	const char *bodies[PASS_MAX] = { HAIR_XFORM_GLSL, HAIR_LIGHT_GLSL, HAIR_PREP_GLSL, HAIR_SCAN_GLSL, HAIR_BIN_GLSL, HAIR_RASTER_GLSL };
+	for (int i = 0; i < PASS_MAX; i++) {
+		Ref<RDShaderSource> src;
+		src.instantiate();
+		src->set_stage_source(RD::SHADER_STAGE_COMPUTE, String(HAIR_COMMON_GLSL) + String(bodies[i]));
+		Ref<RDShaderSPIRV> spirv = rd->shader_compile_spirv_from_source(src);
+		String err = spirv->get_stage_compile_error(RD::SHADER_STAGE_COMPUTE);
+		if (!err.is_empty()) {
+			UtilityFunctions::push_error("Goghot hair shader ", i, ": ", err);
+			_free_resources();
+			return;
+		}
+		shaders[i] = rd->shader_create_from_spirv(spirv);
+		pipelines[i] = rd->compute_pipeline_create(shaders[i]);
+	}
+	Ref<RDSamplerState> ss;
+	ss.instantiate();
+	nearest_sampler = rd->sampler_create(ss);
+	frame_buf = rd->storage_buffer_create(sizeof(FrameGPU));
+	ready = true;
+}
+
+void GoghotHairEffect::_free_gpu_hair(GPUHair &p_h) {
+	for (RID *r : { &p_h.local_pts, &p_h.pinfo, &p_h.seg_point, &p_h.world_pts, &p_h.lit, &p_h.density }) {
+		if (r->is_valid()) {
+			rd->free_rid(*r);
+		}
+		*r = RID();
+	}
+	p_h.version = 0;
+}
+
+void GoghotHairEffect::_free_resources() {
+	if (rd == nullptr) {
+		return;
+	}
+	for (auto &kv : gpu) {
+		_free_gpu_hair(kv.second);
+	}
+	gpu.clear();
+	for (int i = 0; i < PASS_MAX; i++) {
+		if (shaders[i].is_valid()) {
+			rd->free_rid(shaders[i]);
+		}
+		shaders[i] = RID();
+		pipelines[i] = RID();
+	}
+	for (RID *r : { &nearest_sampler, &params_buf, &frame_buf, &segs_buf, &tile_count, &tile_offset, &tile_cursor, &entries }) {
+		if (r->is_valid()) {
+			rd->free_rid(*r);
+		}
+		*r = RID();
+	}
+	params_cap = segs_cap = tiles_cap = entries_cap = 0;
+	ready = false;
+	rd = nullptr;
+}
+
+void GoghotHairEffect::_ensure(RID &p_buf, uint32_t &p_cap, uint32_t p_need, uint32_t p_stride) {
+	if (p_buf.is_valid() && p_cap >= p_need) {
+		return;
+	}
+	if (p_buf.is_valid()) {
+		rd->free_rid(p_buf);
+	}
+	p_cap = MAX(p_need + p_need / 4, 64u);
+	p_buf = rd->storage_buffer_create(p_cap * p_stride);
+}
+
+bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data) {
+	_free_gpu_hair(p_h);
+	if (p_data.is_null() || !p_data->is_valid()) {
+		return false;
+	}
+	const PackedVector3Array pts = p_data->get_points();
+	const PackedInt32Array offs = p_data->get_strand_offsets();
+	const PackedFloat32Array widths = p_data->get_widths();
+	const int strands = p_data->get_strand_count();
+	const uint32_t np = uint32_t(pts.size());
+	const uint32_t ns = np - uint32_t(strands);
+	PackedFloat32Array local;
+	local.resize(int64_t(np) * 4);
+	PackedInt32Array pinfo;
+	pinfo.resize(np);
+	PackedInt32Array seg_point;
+	seg_point.resize(ns);
+	float *lp = local.ptrw();
+	int32_t *pi = pinfo.ptrw();
+	int32_t *sp = seg_point.ptrw();
+	uint32_t seg = 0;
+	for (int s = 0; s < strands; s++) {
+		const int a = offs[s], b = offs[s + 1];
+		for (int i = a; i < b; i++) {
+			const float t = float(i - a) / float(b - 1 - a);
+			lp[i * 4 + 0] = pts[i].x;
+			lp[i * 4 + 1] = pts[i].y;
+			lp[i * 4 + 2] = pts[i].z;
+			lp[i * 4 + 3] = widths.is_empty() ? Math::lerp(p_data->get_root_width(), p_data->get_tip_width(), t) : widths[i];
+			uint32_t info = uint32_t(t * 65535.0f + 0.5f);
+			if (i == a) {
+				info |= 0x10000u;
+			}
+			if (i == b - 1) {
+				info |= 0x20000u;
+			} else {
+				uint32_t flags = (i == a ? 1u : 0u) | (i == b - 2 ? 2u : 0u);
+				sp[seg++] = int32_t(uint32_t(i) | (flags << 30));
+			}
+			pi[i] = int32_t(info);
+		}
+	}
+	p_h.points = np;
+	p_h.segments = ns;
+	p_h.local_pts = rd->storage_buffer_create(np * 16, local.to_byte_array());
+	p_h.pinfo = rd->storage_buffer_create(np * 4, pinfo.to_byte_array());
+	p_h.seg_point = rd->storage_buffer_create(ns * 4, seg_point.to_byte_array());
+	p_h.world_pts = rd->storage_buffer_create(np * 16);
+	p_h.lit = rd->storage_buffer_create(np * 8);
+	p_h.density = rd->storage_buffer_create(VOX * VOX * VOX * 4);
+	p_h.version = (uint64_t(p_data->get_instance_id()) * 0x9E3779B97F4A7C15ull) ^ p_data->get_version();
+	return true;
+}
+
+void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderData *p_render_data) {
+	if (p_effect_callback_type != EFFECT_CALLBACK_TYPE_POST_SKY || !ready || p_render_data == nullptr) {
+		return;
+	}
+	RenderSceneBuffersRD *rb = Object::cast_to<RenderSceneBuffersRD>(p_render_data->get_render_scene_buffers().ptr());
+	RenderSceneData *sd = p_render_data->get_render_scene_data();
+	if (rb == nullptr || sd == nullptr || rb->get_view_count() != 1) {
+		return;
+	}
+	std::vector<HairFrameState> frame_states;
+	{
+		std::lock_guard<std::mutex> lock(states_mutex);
+		frame_states = states;
+	}
+	// Drop GPU data of hairs that are gone.
+	for (auto it = gpu.begin(); it != gpu.end();) {
+		bool alive = false;
+		for (const HairFrameState &s : frame_states) {
+			alive = alive || s.node_id == it->first;
+		}
+		if (!alive) {
+			_free_gpu_hair(it->second);
+			it = gpu.erase(it);
+		} else {
+			++it;
+		}
+	}
+	struct Item {
+		const HairFrameState *state;
+		GPUHair *g;
+		uint32_t seg_base;
+	};
+	std::vector<Item> items;
+	uint32_t total_segs = 0;
+	for (const HairFrameState &s : frame_states) {
+		if (s.data.is_null()) {
+			continue;
+		}
+		GPUHair &g = gpu[s.node_id];
+		const uint64_t want = (uint64_t(s.data->get_instance_id()) * 0x9E3779B97F4A7C15ull) ^ s.data->get_version();
+		if (g.version != want && !_upload(g, s.data)) {
+			continue;
+		}
+		items.push_back({ &s, &g, total_segs });
+		total_segs += g.segments;
+	}
+	if (items.empty()) {
+		return;
+	}
+
+	const Vector2i size = rb->get_internal_size();
+	const Vector2i tiles((size.x + TILE - 1) / TILE, (size.y + TILE - 1) / TILE);
+	const uint32_t tile_n = uint32_t(tiles.x * tiles.y);
+	_ensure(params_buf, params_cap, uint32_t(items.size()), sizeof(HairParamsGPU));
+	_ensure(segs_buf, segs_cap, total_segs, 48);
+	const uint32_t old_tiles = tiles_cap;
+	_ensure(tile_count, tiles_cap, tile_n, 4);
+	if (tiles_cap != old_tiles || !tile_offset.is_valid()) {
+		uint32_t c = tiles_cap;
+		uint32_t dummy = 0;
+		if (tile_offset.is_valid()) {
+			rd->free_rid(tile_offset);
+			rd->free_rid(tile_cursor);
+		}
+		tile_offset = RID();
+		tile_cursor = RID();
+		_ensure(tile_offset, dummy, c, 4);
+		dummy = 0;
+		_ensure(tile_cursor, dummy, c, 4);
+	}
+	_ensure(entries, entries_cap, MIN(MAX(total_segs * 12u, 1u << 22), 1u << 26), 4);
+
+	// Frame constants.
+	const Projection proj = sd->get_cam_projection();
+	const Transform3D cam = sd->get_cam_transform();
+	const Projection view(cam.affine_inverse());
+	FrameGPU f = {};
+	store_m(proj * view, f.view_proj);
+	store_m(view, f.view);
+	store_m(proj.inverse(), f.inv_proj);
+	f.cam_pos[0] = cam.origin.x;
+	f.cam_pos[1] = cam.origin.y;
+	f.cam_pos[2] = cam.origin.z;
+	f.size[0] = size.x;
+	f.size[1] = size.y;
+	f.size[2] = tiles.x;
+	f.size[3] = tiles.y;
+	f.caps[0] = entries_cap;
+	f.caps[1] = total_segs;
+	PackedByteArray fb;
+	fb.resize(sizeof(f));
+	memcpy(fb.ptrw(), &f, sizeof(f));
+	rd->buffer_update(frame_buf, 0, sizeof(f), fb);
+
+	// Per hair constants.
+	PackedByteArray pb;
+	pb.resize(int64_t(items.size()) * sizeof(HairParamsGPU));
+	HairParamsGPU *hp = reinterpret_cast<HairParamsGPU *>(pb.ptrw());
+	for (size_t k = 0; k < items.size(); k++) {
+		const HairFrameState &s = *items[k].state;
+		HairParamsGPU &p = hp[k];
+		p = {};
+		store_m(Projection(s.xform), p.xform);
+		// Voxel grid: a cube around the hair bounds (padded so shadow marches start inside).
+		const AABB box = s.world_aabb.grow(0.02f);
+		const float extent = MAX(box.size.x, MAX(box.size.y, box.size.z));
+		const float vs = MAX(extent / float(VOX), 1e-4f);
+		const Vector3 org = box.get_center() - Vector3(0.5f, 0.5f, 0.5f) * (vs * VOX);
+		p.vox_origin[0] = org.x;
+		p.vox_origin[1] = org.y;
+		p.vox_origin[2] = org.z;
+		p.vox_origin[3] = vs;
+		p.base_color[0] = s.base_color.r;
+		p.base_color[1] = s.base_color.g;
+		p.base_color[2] = s.base_color.b;
+		p.base_color[3] = s.roughness;
+		p.sun_dir[0] = s.sun_dir.x;
+		p.sun_dir[1] = s.sun_dir.y;
+		p.sun_dir[2] = s.sun_dir.z;
+		p.sun_dir[3] = s.has_sun ? 1.0f : 0.0f;
+		p.sun_color[0] = s.sun_color.r;
+		p.sun_color[1] = s.sun_color.g;
+		p.sun_color[2] = s.sun_color.b;
+		p.shape[0] = CLAMP(s.fiber_opacity, 0.0f, 1.0f);
+		p.shape[1] = MAX(s.shadow_density, 0.0f);
+		p.shape[2] = CLAMP(s.ambient_occlusion, 0.0f, 1.0f);
+		p.shape[3] = MAX(s.width_scale, 0.0f);
+		p.info[0] = items[k].g->points;
+		p.info[1] = items[k].g->segments;
+		p.info[2] = items[k].seg_base;
+		p.info[3] = 1u | (uint32_t(MAX(s.debug_view, 0)) << 8);
+		for (int i = 0; i < 9; i++) {
+			const Color c = s.sky_sh.size() == 9 ? s.sky_sh[i] : (i == 0 ? s.ambient * 3.5449077f : Color(0, 0, 0)); // constant: L00 = c * sqrt(4 pi)
+			p.sh[i][0] = c.r;
+			p.sh[i][1] = c.g;
+			p.sh[i][2] = c.b;
+		}
+	}
+	rd->buffer_update(params_buf, 0, pb.size(), pb);
+	rd->buffer_clear(tile_count, 0, tile_n * 4);
+	for (const Item &it : items) {
+		rd->buffer_clear(it.g->density, 0, VOX * VOX * VOX * 4);
+	}
+
+	const RID color = rb->get_color_layer(0);
+	const RID depth = rb->get_depth_layer(0);
+	auto buf = [&](int b, const RID &r) { return make_u(RD::UNIFORM_TYPE_STORAGE_BUFFER, b, r); };
+	auto push = [&](int64_t cl, uint32_t hair) {
+		PackedByteArray pc;
+		pc.resize(16);
+		pc.fill(0);
+		pc.encode_u32(0, hair);
+		rd->compute_list_set_push_constant(cl, pc, pc.size());
+	};
+	auto dispatch = [&](int64_t cl, Pass pass, const TypedArray<RDUniform> &us, uint32_t x, uint32_t y) {
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[pass]);
+		rd->compute_list_bind_uniform_set(cl, UniformSetCacheRD::get_cache(shaders[pass], 0, us), 0);
+	};
+
+	rd->capture_timestamp("goghot_hair_begin");
+	int64_t cl = rd->compute_list_begin();
+	for (size_t k = 0; k < items.size(); k++) {
+		GPUHair &g = *items[k].g;
+		{
+			TypedArray<RDUniform> us;
+			us.push_back(buf(0, params_buf));
+			us.push_back(buf(1, g.local_pts));
+			us.push_back(buf(2, g.pinfo));
+			us.push_back(buf(3, g.world_pts));
+			us.push_back(buf(4, g.density));
+			dispatch(cl, PASS_XFORM, us, 0, 0);
+			push(cl, uint32_t(k));
+			rd->compute_list_dispatch(cl, (g.points + 63) / 64, 1, 1);
+			rd->compute_list_add_barrier(cl);
+		}
+		{
+			TypedArray<RDUniform> us;
+			us.push_back(buf(0, params_buf));
+			us.push_back(buf(1, frame_buf));
+			us.push_back(buf(2, g.pinfo));
+			us.push_back(buf(3, g.world_pts));
+			us.push_back(buf(4, g.density));
+			us.push_back(buf(5, g.lit));
+			dispatch(cl, PASS_LIGHT, us, 0, 0);
+			push(cl, uint32_t(k));
+			rd->compute_list_dispatch(cl, (g.points + 63) / 64, 1, 1);
+			rd->compute_list_add_barrier(cl);
+		}
+	}
+	rd->compute_list_end();
+	rd->capture_timestamp("goghot_hair_prep");
+	cl = rd->compute_list_begin();
+	for (size_t k = 0; k < items.size(); k++) {
+		GPUHair &g = *items[k].g;
+		{
+			TypedArray<RDUniform> us;
+			us.push_back(buf(0, params_buf));
+			us.push_back(buf(1, frame_buf));
+			us.push_back(buf(2, g.seg_point));
+			us.push_back(buf(3, g.world_pts));
+			us.push_back(buf(4, g.lit));
+			us.push_back(buf(5, segs_buf));
+			us.push_back(buf(6, tile_count));
+			dispatch(cl, PASS_PREP, us, 0, 0);
+			push(cl, uint32_t(k));
+			rd->compute_list_dispatch(cl, (g.segments + 63) / 64, 1, 1);
+		}
+	}
+	rd->compute_list_end();
+	rd->capture_timestamp("goghot_hair_bin");
+	cl = rd->compute_list_begin();
+	{
+		TypedArray<RDUniform> us;
+		us.push_back(buf(0, frame_buf));
+		us.push_back(buf(1, tile_count));
+		us.push_back(buf(2, tile_offset));
+		us.push_back(buf(3, tile_cursor));
+		dispatch(cl, PASS_SCAN, us, 0, 0);
+		rd->compute_list_dispatch(cl, 1, 1, 1);
+		rd->compute_list_add_barrier(cl);
+	}
+	{
+		TypedArray<RDUniform> us;
+		us.push_back(buf(0, frame_buf));
+		us.push_back(buf(1, segs_buf));
+		us.push_back(buf(2, tile_cursor));
+		us.push_back(buf(3, entries));
+		dispatch(cl, PASS_BIN, us, 0, 0);
+		rd->compute_list_dispatch(cl, (total_segs + 63) / 64, 1, 1);
+	}
+	rd->compute_list_end();
+	rd->capture_timestamp("goghot_hair_raster");
+	cl = rd->compute_list_begin();
+	{
+		TypedArray<RDUniform> us;
+		us.push_back(buf(0, frame_buf));
+		us.push_back(buf(1, segs_buf));
+		us.push_back(buf(2, tile_count));
+		us.push_back(buf(3, tile_offset));
+		us.push_back(buf(4, entries));
+		us.push_back(make_u(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, nearest_sampler, depth));
+		us.push_back(make_u(RD::UNIFORM_TYPE_IMAGE, 6, color));
+		dispatch(cl, PASS_RASTER, us, 0, 0);
+		rd->compute_list_dispatch(cl, uint32_t(tiles.x), uint32_t(tiles.y), 1);
+	}
+	rd->compute_list_end();
+	rd->capture_timestamp("goghot_hair_end");
+}
+
+void GoghotHairEffect::_notification(int p_what) {
+	if (p_what == NOTIFICATION_PREDELETE) {
+		_free_resources();
+	}
+}
+
+GoghotHairEffect::GoghotHairEffect() {
+	set_effect_callback_type(EFFECT_CALLBACK_TYPE_POST_SKY);
+	_create_resources();
+}
+
+GoghotHairEffect::~GoghotHairEffect() {
+	_free_resources();
+}
+
+// --- GoghotHair ---
+
+static float exposure_scale_of(Viewport *p_vp, bool &r_physical) {
+	r_physical = bool(ProjectSettings::get_singleton()->get_setting("rendering/lights_and_shadows/use_physical_light_units", false));
+	Ref<CameraAttributes> ca;
+	if (Camera3D *cam = p_vp->get_camera_3d()) {
+		ca = cam->get_attributes();
+	}
+	if (ca.is_null() && p_vp->find_world_3d().is_valid()) {
+		ca = p_vp->find_world_3d()->get_camera_attributes();
+	}
+	float scale = 1.0f;
+	if (ca.is_valid()) {
+		scale = ca->get_exposure_multiplier();
+		if (r_physical) {
+			if (Ref<CameraAttributesPhysical> phys = ca; phys.is_valid()) {
+				const float e = phys->get_aperture() * phys->get_aperture() * phys->get_shutter_speed() * (100.0f / phys->get_exposure_sensitivity());
+				scale *= 1.0f / (e * 1.2f);
+			} else {
+				scale *= ca->get_exposure_sensitivity() / 3072007.0f;
+			}
+		}
+	}
+	return scale;
+}
+
+void GoghotHair::_attach_effect() {
+	Viewport *vp = get_viewport();
+	if (vp == nullptr || Engine::get_singleton()->is_editor_hint()) {
+		return;
+	}
+	Camera3D *cam = vp->get_camera_3d();
+	if (cam == nullptr) {
+		return;
+	}
+	Ref<Compositor> comp = cam->get_compositor();
+	if (comp.is_null()) {
+		// The camera's compositor replaces the WorldEnvironment's: use that one when there is one.
+		TypedArray<Node> wes = get_tree()->get_root()->find_children("*", "WorldEnvironment", true, false);
+		for (int i = 0; i < wes.size() && comp.is_null(); i++) {
+			if (WorldEnvironment *we = Object::cast_to<WorldEnvironment>(Object::cast_to<Node>(wes[i]))) {
+				comp = we->get_compositor();
+			}
+		}
+		if (comp.is_null()) {
+			comp.instantiate();
+			cam->set_compositor(comp);
+		}
+	}
+	Ref<GoghotHairEffect> fx = GoghotHairEffect::get_shared();
+	TypedArray<CompositorEffect> effects = comp->get_compositor_effects();
+	if (!effects.has(fx)) {
+		effects.push_back(fx);
+		comp->set_compositor_effects(effects);
+	}
+}
+
+void GoghotHair::_publish() {
+	HairFrameState s;
+	s.node_id = get_instance_id();
+	s.data = data;
+	s.xform = get_global_transform();
+	if (data.is_valid()) {
+		s.world_aabb = s.xform.xform(data->get_aabb());
+	}
+	s.base_color = base_color.srgb_to_linear();
+	s.roughness = roughness;
+	s.width_scale = width_scale;
+	s.fiber_opacity = fiber_opacity;
+	s.shadow_density = shadow_density;
+	s.ambient_occlusion = ambient_occlusion;
+	s.debug_view = debug_view;
+
+	Viewport *vp = get_viewport();
+	bool physical = false;
+	const float exposure = vp ? exposure_scale_of(vp, physical) : 1.0f;
+	const uint64_t now = Time::get_singleton()->get_ticks_usec();
+	DirectionalLight3D *light = light_id.is_valid() ? Object::cast_to<DirectionalLight3D>(ObjectDB::get_instance(uint64_t(light_id))) : nullptr;
+	if ((light == nullptr || !light->is_inside_tree()) && now >= light_search_usec) {
+		light_search_usec = now + 250000;
+		light = nullptr;
+		TypedArray<Node> lights = get_tree()->get_root()->find_children("*", "DirectionalLight3D", true, false);
+		for (int i = 0; i < lights.size() && light == nullptr; i++) {
+			DirectionalLight3D *dl = Object::cast_to<DirectionalLight3D>(Object::cast_to<Node>(lights[i]));
+			if (dl && dl->is_visible_in_tree()) {
+				light = dl;
+			}
+		}
+		light_id = light ? ObjectID(light->get_instance_id()) : ObjectID();
+	}
+	if (light && light->is_visible_in_tree()) {
+		s.has_sun = true;
+		s.sun_dir = light->get_global_transform().basis.get_column(2).normalized(); // toward the light (it shines along -Z)
+		float e = light->get_param(Light3D::PARAM_ENERGY) * exposure;
+		Color c = light->get_color().srgb_to_linear();
+		if (physical) {
+			e *= light->get_param(Light3D::PARAM_INTENSITY) / float(Math_PI_CONST);
+			c *= light->get_correlated_color().srgb_to_linear();
+		}
+		// Godot's directional light: radiance * n.l with this energy; our lobes are per steradian -> * PI.
+		s.sun_color = c * (e * float(Math_PI_CONST));
+	}
+	// Ambient: Goghot GI's sky SH when GI runs, otherwise the Environment's ambient color.
+	PotatoEaterGI *gi = gi_id.is_valid() ? Object::cast_to<PotatoEaterGI>(ObjectDB::get_instance(uint64_t(gi_id))) : nullptr;
+	if (gi == nullptr && now >= gi_search_usec) {
+		gi_search_usec = now + 250000;
+		TypedArray<Node> gis = get_tree()->get_root()->find_children("*", "PotatoEaterGI", true, false);
+		gi = gis.is_empty() ? nullptr : Object::cast_to<PotatoEaterGI>(Object::cast_to<Node>(gis[0]));
+		gi_id = gi ? ObjectID(gi->get_instance_id()) : ObjectID();
+	}
+	if (gi && gi->get_effect().is_valid() && gi->get_effect()->get_sky_sh().size() == 9) {
+		s.sky_sh = gi->get_effect()->get_sky_sh();
+		const float k = gi->get_effect()->get_sky_energy();
+		for (int j = 0; j < 9; j++) {
+			s.sky_sh.set(j, s.sky_sh[j] * k);
+		}
+	}
+	if (s.sky_sh.is_empty() && vp && vp->find_world_3d().is_valid()) {
+		Ref<Environment> env = vp->find_world_3d()->get_environment();
+		if (Camera3D *cam = vp->get_camera_3d(); cam && cam->get_environment().is_valid()) {
+			env = cam->get_environment();
+		}
+		if (env.is_valid()) {
+			s.ambient = env->get_ambient_light_color().srgb_to_linear() * env->get_ambient_light_energy() * exposure;
+		}
+	}
+	last_state = s;
+	GoghotHairEffect::publish(s);
+}
+
+Dictionary GoghotHair::get_debug_info() {
+	Dictionary d;
+	d["has_sun"] = last_state.has_sun;
+	d["sun_dir"] = last_state.sun_dir;
+	d["sun_color"] = last_state.sun_color;
+	d["sky_sh"] = last_state.sky_sh;
+	d["ambient"] = last_state.ambient;
+	return d;
+}
+
+void GoghotHair::_notification(int p_what) {
+	switch (p_what) {
+		case NOTIFICATION_ENTER_TREE:
+			set_process_internal(true);
+			break;
+		case NOTIFICATION_EXIT_TREE:
+			GoghotHairEffect::remove(get_instance_id());
+			break;
+		case NOTIFICATION_INTERNAL_PROCESS:
+			if (is_visible_in_tree() && data.is_valid()) {
+				_attach_effect();
+				_publish();
+			} else {
+				GoghotHairEffect::remove(get_instance_id());
+			}
+			break;
+	}
+}
+
+GoghotHair::GoghotHair() {}
+
+void GoghotHair::_bind_methods() {
+#define HAIR_PROP(m_type, m_name, m_hint, m_hint_str)                                            \
+	ClassDB::bind_method(D_METHOD("set_" #m_name, "value"), &GoghotHair::set_##m_name);           \
+	ClassDB::bind_method(D_METHOD("get_" #m_name), &GoghotHair::get_##m_name);                    \
+	ADD_PROPERTY(PropertyInfo(m_type, #m_name, m_hint, m_hint_str), "set_" #m_name, "get_" #m_name);
+	HAIR_PROP(Variant::OBJECT, data, PROPERTY_HINT_RESOURCE_TYPE, "GoghotHairData")
+	HAIR_PROP(Variant::COLOR, base_color, PROPERTY_HINT_COLOR_NO_ALPHA, "")
+	HAIR_PROP(Variant::FLOAT, roughness, PROPERTY_HINT_RANGE, "0.05,1,0.01")
+	HAIR_PROP(Variant::FLOAT, width_scale, PROPERTY_HINT_RANGE, "0,10,0.01")
+	HAIR_PROP(Variant::FLOAT, fiber_opacity, PROPERTY_HINT_RANGE, "0,1,0.01")
+	HAIR_PROP(Variant::FLOAT, shadow_density, PROPERTY_HINT_RANGE, "0,4,0.01")
+	HAIR_PROP(Variant::FLOAT, ambient_occlusion, PROPERTY_HINT_RANGE, "0,1,0.01")
+	HAIR_PROP(Variant::INT, debug_view, PROPERTY_HINT_ENUM, "Off,Sun Transmittance,Sun Specular,Fibers To Sun")
+	ClassDB::bind_method(D_METHOD("get_debug_info"), &GoghotHair::get_debug_info);
+#undef HAIR_PROP
+}
+
+} // namespace goghot
