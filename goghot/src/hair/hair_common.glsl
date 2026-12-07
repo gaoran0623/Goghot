@@ -25,6 +25,8 @@ struct HairParams {
 	uvec4 info; // x: points, y: segments, z: first global segment, w: bit 0 has SH, bits 8+: debug view (1 sun transmittance, 2 sun specular, 3 fibers to sun)
 	vec4 sh[9]; // sky radiance L2 SH (linear, world), when info.w
 	mat4 scalp_xform; // scalp mesh space -> world (HAIR_SCALP)
+	vec4 sim0; // xyz: gravity (m/s^2), w: time step (s) (hair_sim.glsl)
+	vec4 sim1; // x: global shape stiffness, y: local shape stiffness, z: damping (per 1/60 s), w: dt / last dt
 };
 
 struct Frame {

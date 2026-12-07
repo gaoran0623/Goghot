@@ -5,6 +5,9 @@
 #include "gi/gi_node.h"
 
 #include <godot_cpp/classes/camera3d.hpp>
+#include <godot_cpp/classes/capsule_shape3d.hpp>
+#include <godot_cpp/classes/collision_shape3d.hpp>
+#include <godot_cpp/classes/sphere_shape3d.hpp>
 #include <godot_cpp/classes/camera_attributes.hpp>
 #include <godot_cpp/classes/camera_attributes_physical.hpp>
 #include <godot_cpp/classes/compositor.hpp>
@@ -53,6 +56,7 @@
 #include "hair/hair_probe_sh.glsl.gen.h"
 #include "hair/hair_scalp.glsl.gen.h"
 #include "hair/hair_shadow_mesh.glsl.gen.h"
+#include "hair/hair_sim.glsl.gen.h"
 #include "hair/hair_light.glsl.gen.h"
 #include "hair/hair_prep.glsl.gen.h"
 #include "hair/hair_raster.glsl.gen.h"
@@ -80,8 +84,10 @@ struct HairParamsGPU {
 	uint32_t info[4];
 	float sh[9][4];
 	float scalp_xform[16];
+	float sim0[4];
+	float sim1[4];
 };
-static_assert(sizeof(HairParamsGPU) == 384, "HairParams layout");
+static_assert(sizeof(HairParamsGPU) == 416, "HairParams layout");
 
 struct FrameGPU {
 	float view_proj[16];
@@ -123,6 +129,7 @@ static uint64_t shadow_serial_counter = 0;
 static constexpr uint32_t SHADOW_TEX_WIDTH = 4096; // as in hair_common.glsl
 static constexpr uint32_t PROBES = 4 * 4 * 4; // PROBE_RES^3, hair_common.glsl
 static constexpr uint32_t PROBE_RAYS = 64;
+static constexpr uint32_t MAX_COLLIDERS = 32; // per hair (hair_sim.glsl)
 
 bool GoghotHairEffect::get_shadow_proxy(uint64_t p_node_id, ShadowProxy &r_proxy) {
 	std::lock_guard<std::mutex> lock(states_mutex);
@@ -174,7 +181,7 @@ void GoghotHairEffect::_create_resources() {
 	if (rd == nullptr) {
 		return;
 	}
-	const char *bodies[PASS_MAX] = { HAIR_XFORM_GLSL, HAIR_INTERP_GLSL, HAIR_LIGHT_GLSL, HAIR_PREP_GLSL, HAIR_SCAN_GLSL, HAIR_BIN_GLSL, HAIR_RASTER_GLSL, HAIR_SHADOW_GLSL, HAIR_SUN_RAYS_GLSL, HAIR_PROBE_RAYS_GLSL, HAIR_PROBE_SH_GLSL, HAIR_SCALP_GLSL };
+	const char *bodies[PASS_MAX] = { HAIR_XFORM_GLSL, HAIR_INTERP_GLSL, HAIR_LIGHT_GLSL, HAIR_PREP_GLSL, HAIR_SCAN_GLSL, HAIR_BIN_GLSL, HAIR_RASTER_GLSL, HAIR_SHADOW_GLSL, HAIR_SUN_RAYS_GLSL, HAIR_PROBE_RAYS_GLSL, HAIR_PROBE_SH_GLSL, HAIR_SCALP_GLSL, HAIR_SIM_GLSL };
 	for (int i = 0; i < PASS_MAX; i++) {
 		Ref<RDShaderSource> src;
 		src.instantiate();
@@ -223,7 +230,7 @@ void GoghotHairEffect::_create_resources() {
 }
 
 void GoghotHairEffect::_free_gpu_hair(GPUHair &p_h) {
-	for (RID *r : { &p_h.local_pts, &p_h.pinfo, &p_h.seg_point, &p_h.world_pts, &p_h.world_prev, &p_h.vis_rays, &p_h.probe_rays, &p_h.probe_sh, &p_h.strand_of, &p_h.strand_tris, &p_h.strand_frames, &p_h.scalp_rest, &p_h.lit, &p_h.density, &p_h.guide_strands, &p_h.children, &p_h.child_of }) {
+	for (RID *r : { &p_h.local_pts, &p_h.pinfo, &p_h.seg_point, &p_h.world_pts, &p_h.world_prev, &p_h.vis_rays, &p_h.probe_rays, &p_h.probe_sh, &p_h.strand_of, &p_h.strand_tris, &p_h.strand_frames, &p_h.scalp_rest, &p_h.sim_target, &p_h.sim_prev, &p_h.sim_colliders, &p_h.lit, &p_h.density, &p_h.guide_strands, &p_h.children, &p_h.child_of }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 		}
@@ -236,6 +243,8 @@ void GoghotHairEffect::_free_gpu_hair(GPUHair &p_h) {
 	p_h.shadow_segments = PackedInt32Array();
 	p_h.version = 0;
 	p_h.has_prev = false;
+	p_h.sim_valid = false;
+	p_h.sim_frame = UINT64_MAX;
 	p_h.probes_valid = false;
 	p_h.scalp_surface = -1;
 }
@@ -590,6 +599,9 @@ bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data, 
 		p_h.scalp_rest = rd->storage_buffer_create(uint32_t(p_scalp->rest_positions.size()) * 4, p_scalp->rest_positions.to_byte_array());
 		p_h.scalp_surface = p_scalp->surface;
 	}
+	p_h.sim_target = rd->storage_buffer_create(guide_points * 16);
+	p_h.sim_prev = rd->storage_buffer_create(guide_points * 16);
+	p_h.sim_colliders = rd->storage_buffer_create(MAX_COLLIDERS * 32);
 	p_h.guide_strands_n = uint32_t(strands);
 	p_h.version = _version_key(p_data, per, p_scalp);
 	return true;
@@ -641,6 +653,7 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 		uint32_t seg_base;
 		GoghotScreenProbeGI *gi; // traces the hair's GI probes, or null (no hardware ray tracing world)
 		bool sun_rays; // and the scene's sun shadow on the hair
+		uint32_t sim_flags; // hair_sim.glsl SIM_*
 	};
 	std::vector<Item> items;
 	uint32_t total_segs = 0;
@@ -659,7 +672,7 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 			sp.segments = g.shadow_segments;
 			sp.serial = ++shadow_serial_counter;
 		}
-		items.push_back({ &s, &g, total_segs, nullptr, false });
+		items.push_back({ &s, &g, total_segs, nullptr, false, 0u });
 		total_segs += g.segments;
 	}
 	if (items.empty()) {
@@ -784,6 +797,37 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 		items[k].sun_rays = items[k].gi && s.has_sun;
 		p.info[3] = 1u | (items[k].sun_rays ? 2u : 0u) | (items[k].gi ? 4u : 0u) | (items[k].g->scalp_surface >= 0 ? 8u : 0u) | (uint32_t(MAX(s.debug_view, 0)) << 8);
 		store_m(Projection(s.scalp_xform), p.scalp_xform);
+		p.sim0[0] = s.gravity.x;
+		p.sim0[1] = s.gravity.y;
+		p.sim0[2] = s.gravity.z;
+		p.sim0[3] = s.sim_dt;
+		{
+			// Steps once per process frame (other viewports of the frame reuse the state). Time corrected Verlet:
+			// the last step's displacement is scaled by this step's dt / the last one's.
+			GPUHair &g = *items[k].g;
+			uint32_t flags = 0;
+			if (s.simulate) {
+				flags = (g.sim_frame != s.sim_frame ? 1u : 0u) | (g.sim_valid ? 0u : 2u);
+				if ((flags & 1u) && !(flags & 2u)) {
+					p.sim1[3] = g.sim_dt_prev > 1e-5f ? MIN(s.sim_dt / g.sim_dt_prev, 2.0f) : 1.0f;
+				}
+				if (flags & 1u) {
+					g.sim_dt_prev = s.sim_dt;
+				}
+				g.sim_frame = s.sim_frame;
+				g.sim_valid = true;
+			} else {
+				g.sim_valid = false;
+			}
+			items[k].sim_flags = flags;
+		}
+		p.sim1[0] = CLAMP(s.stiffness_global, 0.0f, 1.0f);
+		p.sim1[1] = CLAMP(s.stiffness_local, 0.0f, 1.0f);
+		p.sim1[2] = CLAMP(s.damping, 0.0f, 1.0f);
+		if (s.simulate && !s.colliders.is_empty()) {
+			const int64_t n = MIN(s.colliders.size(), int64_t(MAX_COLLIDERS) * 8);
+			rd->buffer_update(items[k].g->sim_colliders, 0, uint32_t(n) * 4, s.colliders.to_byte_array().slice(0, n * 4));
+		}
 		for (int i = 0; i < 9; i++) {
 			const Color c = s.sky_sh.size() == 9 ? s.sky_sh[i] : (i == 0 ? s.ambient * 3.5449077f : Color(0, 0, 0)); // constant: L00 = c * sqrt(4 pi)
 			p.sh[i][0] = c.r;
@@ -823,6 +867,7 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 	for (size_t k = 0; k < items.size(); k++) {
 		GPUHair &g = *items[k].g;
 		const bool bound = g.scalp_surface >= 0;
+		const bool sim = items[k].state->simulate;
 		if (bound) {
 			// This frame's scalp: Godot's deformed vertex buffer when skinned, else the rest positions.
 			RID src = RenderingServer::get_singleton()->instance_surface_get_vertex_buffer_rd_rid(items[k].state->scalp_instance, g.scalp_surface);
@@ -842,12 +887,54 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 			us.push_back(buf(0, params_buf));
 			us.push_back(buf(1, g.local_pts));
 			us.push_back(buf(2, g.pinfo));
-			us.push_back(buf(3, g.world_pts));
+			us.push_back(buf(3, sim ? g.sim_target : g.world_pts));
 			us.push_back(buf(4, g.density));
 			us.push_back(buf(5, bound ? g.strand_of : g.pinfo));
 			us.push_back(buf(6, bound ? g.strand_frames : g.world_pts));
 			dispatch(cl, PASS_XFORM, us, 0, 0);
-			push(cl, uint32_t(k), g.guide_points);
+			PackedByteArray pc;
+			pc.resize(16);
+			pc.fill(0);
+			pc.encode_u32(0, uint32_t(k));
+			pc.encode_u32(4, g.guide_points);
+			pc.encode_u32(8, sim ? 1u : 0u);
+			rd->compute_list_set_push_constant(cl, pc, pc.size());
+			rd->compute_list_dispatch(cl, (g.guide_points + 63) / 64, 1, 1);
+			rd->compute_list_add_barrier(cl);
+		}
+		if (sim) {
+			const HairFrameState &st = *items[k].state;
+			TypedArray<RDUniform> us;
+			us.push_back(buf(0, params_buf));
+			us.push_back(buf(1, g.guide_strands));
+			us.push_back(buf(2, g.sim_target));
+			us.push_back(buf(3, g.world_pts));
+			us.push_back(buf(4, g.sim_prev));
+			us.push_back(buf(5, g.sim_colliders));
+			dispatch(cl, PASS_SIM, us, 0, 0);
+			PackedByteArray pc;
+			pc.resize(16);
+			pc.encode_u32(0, uint32_t(k));
+			pc.encode_u32(4, g.guide_strands_n);
+			pc.encode_u32(8, items[k].sim_flags);
+			pc.encode_u32(12, uint32_t(MIN(st.colliders.size() / 8, int64_t(MAX_COLLIDERS))));
+			rd->compute_list_set_push_constant(cl, pc, pc.size());
+			rd->compute_list_dispatch(cl, (g.guide_strands_n + 63) / 64, 1, 1);
+			rd->compute_list_add_barrier(cl);
+			// Density of the simulated guides (hair_xform.glsl XFORM_SPLAT).
+			TypedArray<RDUniform> xs;
+			xs.push_back(buf(0, params_buf));
+			xs.push_back(buf(1, g.local_pts));
+			xs.push_back(buf(2, g.pinfo));
+			xs.push_back(buf(3, g.world_pts));
+			xs.push_back(buf(4, g.density));
+			xs.push_back(buf(5, bound ? g.strand_of : g.pinfo));
+			xs.push_back(buf(6, bound ? g.strand_frames : g.sim_target));
+			dispatch(cl, PASS_XFORM, xs, 0, 0);
+			pc.encode_u32(4, g.guide_points);
+			pc.encode_u32(8, 2u);
+			pc.encode_u32(12, 0u);
+			rd->compute_list_set_push_constant(cl, pc, pc.size());
 			rd->compute_list_dispatch(cl, (g.guide_points + 63) / 64, 1, 1);
 			rd->compute_list_add_barrier(cl);
 		}
@@ -1233,6 +1320,43 @@ void GoghotHair::_publish() {
 			s.xform = f * bind_follow.affine_inverse() * bind_hair_xform;
 			s.world_aabb = s.xform.xform(data->get_aabb());
 		}
+	}
+
+	if (simulation_enabled && data.is_valid()) {
+		s.simulate = true;
+		s.sim_frame = Engine::get_singleton()->get_process_frames();
+		s.sim_dt = float(CLAMP(get_process_delta_time(), 0.0, 1.0 / 30.0));
+		ProjectSettings *ps = ProjectSettings::get_singleton();
+		s.gravity = Vector3(ps->get_setting("physics/3d/default_gravity_vector", Vector3(0, -1, 0))) * float(ps->get_setting("physics/3d/default_gravity", 9.8)) * simulation_gravity_scale;
+		s.stiffness_global = simulation_global_stiffness;
+		s.stiffness_local = simulation_local_stiffness;
+		s.damping = simulation_damping;
+		for (int i = 0; i < simulation_colliders.size() && s.colliders.size() < int64_t(MAX_COLLIDERS) * 8; i++) {
+			CollisionShape3D *cs = Object::cast_to<CollisionShape3D>(get_node_or_null(simulation_colliders[i]));
+			if (cs == nullptr || cs->is_disabled() || !cs->is_inside_tree()) {
+				continue;
+			}
+			const Transform3D t = cs->get_global_transform();
+			const float sc = MAX(t.basis.get_column(0).length(), MAX(t.basis.get_column(1).length(), t.basis.get_column(2).length()));
+			Vector3 a, b;
+			float r;
+			if (Ref<SphereShape3D> sp = cs->get_shape(); sp.is_valid()) {
+				a = b = t.origin;
+				r = sp->get_radius() * sc;
+			} else if (Ref<CapsuleShape3D> cp = cs->get_shape(); cp.is_valid()) {
+				const float half = MAX(0.5f * cp->get_height() - cp->get_radius(), 0.0f);
+				a = t.xform(Vector3(0, -half, 0));
+				b = t.xform(Vector3(0, half, 0));
+				r = cp->get_radius() * sc;
+			} else {
+				continue;
+			}
+			for (float v : { a.x, a.y, a.z, r, b.x, b.y, b.z, 0.0f }) {
+				s.colliders.push_back(v);
+			}
+		}
+		// The simulated strands swing out of their animated bounds.
+		s.world_aabb = s.world_aabb.grow(0.15f * s.world_aabb.get_longest_axis_size());
 	}
 
 	Viewport *vp = get_viewport();
@@ -1665,6 +1789,14 @@ void GoghotHair::_bind_methods() {
 	HAIR_PROP(Variant::FLOAT, ambient_occlusion, PROPERTY_HINT_RANGE, "0,1,0.01")
 	HAIR_PROP(Variant::INT, children_per_strand, PROPERTY_HINT_RANGE, "0,16,1")
 	HAIR_PROP(Variant::BOOL, cast_shadow, PROPERTY_HINT_NONE, "")
+	ADD_GROUP("Simulation", "simulation_");
+	HAIR_PROP(Variant::BOOL, simulation_enabled, PROPERTY_HINT_NONE, "")
+	HAIR_PROP(Variant::FLOAT, simulation_global_stiffness, PROPERTY_HINT_RANGE, "0,1,0.001")
+	HAIR_PROP(Variant::FLOAT, simulation_local_stiffness, PROPERTY_HINT_RANGE, "0,1,0.01")
+	HAIR_PROP(Variant::FLOAT, simulation_damping, PROPERTY_HINT_RANGE, "0,1,0.01")
+	HAIR_PROP(Variant::FLOAT, simulation_gravity_scale, PROPERTY_HINT_RANGE, "0,4,0.01")
+	HAIR_PROP(Variant::ARRAY, simulation_colliders, PROPERTY_HINT_TYPE_STRING, String::num_int64(Variant::NODE_PATH) + "/" + String::num_int64(PROPERTY_HINT_NODE_PATH_VALID_TYPES) + ":CollisionShape3D")
+	ADD_GROUP("", "");
 	ClassDB::bind_method(D_METHOD("set_scalp", "value"), &GoghotHair::set_scalp);
 	ClassDB::bind_method(D_METHOD("get_scalp"), &GoghotHair::get_scalp);
 	ADD_PROPERTY(PropertyInfo(Variant::NODE_PATH, "scalp", PROPERTY_HINT_NODE_PATH_VALID_TYPES, "MeshInstance3D"), "set_scalp", "get_scalp");

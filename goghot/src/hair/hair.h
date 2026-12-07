@@ -10,6 +10,7 @@
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 
 #include <memory>
 #include <mutex>
@@ -56,6 +57,15 @@ struct HairFrameState {
 	godot::Color sun_color; // scene light units
 	godot::PackedColorArray sky_sh; // 9 coefficients or empty
 	godot::Color ambient; // used when sky_sh is empty
+	// Guide strand dynamics (hair_sim.glsl).
+	bool simulate = false;
+	uint64_t sim_frame = 0; // process frame: the simulation steps once per frame, whatever the viewports
+	float sim_dt = 0.0f;
+	godot::Vector3 gravity;
+	float stiffness_global = 0.05f;
+	float stiffness_local = 0.5f;
+	float damping = 0.05f;
+	godot::PackedFloat32Array colliders; // 8 floats each: a.xyz, radius, b.xyz, 0 (world; sphere: a = b)
 };
 
 // Shadow proxy of one hair: the point texture written every frame and the segments of the proxy mesh.
@@ -85,6 +95,7 @@ public:
 		PASS_PROBE_RAYS,
 		PASS_PROBE_SH,
 		PASS_SCALP,
+		PASS_SIM,
 		PASS_MAX,
 	};
 	enum Draw {
@@ -108,6 +119,10 @@ private:
 		godot::RID strand_of, strand_tris, strand_frames, scalp_rest; // scalp binding
 		uint32_t guide_strands_n = 0;
 		int scalp_surface = -1; // >= 0: bound
+		godot::RID sim_target, sim_prev, sim_colliders; // guide strand dynamics (positions: the guide part of world_pts)
+		uint64_t sim_frame = UINT64_MAX; // last stepped process frame
+		bool sim_valid = false; // sim_pos / sim_prev hold a state
+		float sim_dt_prev = 0.0f;
 		godot::RID shadow_pts; // shadow proxy: points texture (SHADOW_TEX_WIDTH wide)
 		godot::PackedInt32Array shadow_segments; // first point of each segment
 		bool has_prev = false;
@@ -189,6 +204,12 @@ class GoghotHair : public godot::Node3D {
 	float lod_min_fraction = 0.1f;
 	bool cast_shadow = true;
 	godot::NodePath scalp_path;
+	bool simulation_enabled = false;
+	float simulation_global_stiffness = 0.05f;
+	float simulation_local_stiffness = 0.5f;
+	float simulation_damping = 0.05f;
+	float simulation_gravity_scale = 1.0f;
+	godot::TypedArray<godot::NodePath> simulation_colliders; // CollisionShape3D (sphere, capsule)
 
 	// Scalp binding (built when the scalp or the data changes, or by bind_to_scalp()).
 	std::shared_ptr<const ScalpBinding> scalp_binding;
@@ -245,6 +266,18 @@ public:
 	void set_scalp(const godot::NodePath &p_v) { scalp_path = p_v; }
 	godot::NodePath get_scalp() const { return scalp_path; }
 	bool bind_to_scalp() { return _bind_scalp(); }
+	void set_simulation_enabled(bool p_v) { simulation_enabled = p_v; }
+	bool get_simulation_enabled() const { return simulation_enabled; }
+	void set_simulation_global_stiffness(float p_v) { simulation_global_stiffness = p_v; }
+	float get_simulation_global_stiffness() const { return simulation_global_stiffness; }
+	void set_simulation_local_stiffness(float p_v) { simulation_local_stiffness = p_v; }
+	float get_simulation_local_stiffness() const { return simulation_local_stiffness; }
+	void set_simulation_damping(float p_v) { simulation_damping = p_v; }
+	float get_simulation_damping() const { return simulation_damping; }
+	void set_simulation_gravity_scale(float p_v) { simulation_gravity_scale = p_v; }
+	float get_simulation_gravity_scale() const { return simulation_gravity_scale; }
+	void set_simulation_colliders(const godot::TypedArray<godot::NodePath> &p_v) { simulation_colliders = p_v; }
+	godot::TypedArray<godot::NodePath> get_simulation_colliders() const { return simulation_colliders; }
 	void set_cast_shadow(bool p_v) { cast_shadow = p_v; }
 	bool get_cast_shadow() const { return cast_shadow; }
 	void set_children_per_strand(int p_v) { children_per_strand = p_v; }
