@@ -62,7 +62,7 @@ struct HairFrameState {
 	uint64_t sim_frame = 0; // process frame: the simulation steps once per frame, whatever the viewports
 	float sim_dt = 0.0f;
 	godot::Vector3 gravity;
-	float stiffness_global = 0.05f;
+	float stiffness_global = 0.2f;
 	float stiffness_local = 0.5f;
 	float damping = 0.05f;
 	godot::PackedFloat32Array colliders; // 8 floats each: a.xyz, radius, b.xyz, 0 (world; sphere: a = b)
@@ -205,7 +205,7 @@ class GoghotHair : public godot::Node3D {
 	bool cast_shadow = true;
 	godot::NodePath scalp_path;
 	bool simulation_enabled = false;
-	float simulation_global_stiffness = 0.05f;
+	float simulation_global_stiffness = 0.2f;
 	float simulation_local_stiffness = 0.5f;
 	float simulation_damping = 0.05f;
 	float simulation_gravity_scale = 1.0f;

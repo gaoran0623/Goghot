@@ -38,7 +38,9 @@ vec3 rotate_arc(vec3 a, vec3 b, vec3 v) {
 	return v * c + cross(axis, v) + axis * (dot(axis, v) / (1.0 + c));
 }
 
-vec3 collide(vec3 p, float r_point) {
+// Pushes p out of the colliders. A collider never pushes a point farther out than its animated pose (`rest`):
+// hair groomed inside a collider (a collider larger than the scalp) stays where it was groomed.
+vec3 collide(vec3 p, vec3 rest, float r_point) {
 	for (uint k = 0u; k < pc.colliders; k++) {
 		vec4 a = colliders[k * 2u];
 		vec3 b = colliders[k * 2u + 1u].xyz;
@@ -47,7 +49,8 @@ vec3 collide(vec3 p, float r_point) {
 		float t = len2 > 1e-10 ? clamp(dot(p - a.xyz, ab) / len2, 0.0, 1.0) : 0.0;
 		vec3 c = a.xyz + ab * t;
 		vec3 d = p - c;
-		float r = a.w + r_point;
+		float tr = len2 > 1e-10 ? clamp(dot(rest - a.xyz, ab) / len2, 0.0, 1.0) : 0.0;
+		float r = min(a.w + r_point, distance(rest, a.xyz + ab * tr));
 		float dd = dot(d, d);
 		if (dd < r * r) {
 			p = c + (dd > 1e-12 ? d * inversesqrt(dd) : vec3(0.0, 1.0, 0.0)) * r;
@@ -102,6 +105,7 @@ void main() {
 			// Global shape: stronger at the root, fading toward the tip.
 			float along = float(i - a) / float(n - 1u);
 			p = mix(p, t1.xyz, k_global * (1.0 - 0.75 * along));
+			p_free = p; // the global pull counts as velocity (it is what holds the hair up against gravity)
 			// Local shape: the animated segment, rotated with how the parent segment turned.
 			vec3 seg = t1.xyz - t0.xyz;
 			if (i >= a + 2u) {
@@ -113,9 +117,10 @@ void main() {
 			}
 			// The first segment keeps the root direction (the strand leaves the scalp at its groomed angle).
 			p = mix(p, parent + seg, i == a + 1u ? 1.0 : k_local);
-			// The shape pulls move the point without adding velocity (as velocity they ring like springs).
+			// The local pull moves the point without adding velocity (as velocity it rings like a spring along the
+			// strand).
 			vec3 shift = p - p_free;
-			p = collide(p, 0.5 * t1.w);
+			p = collide(p, t1.xyz, 0.5 * t1.w);
 			// Length: follow the leader.
 			vec3 d = p - parent;
 			float dl = length(d);
