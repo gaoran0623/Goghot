@@ -68,6 +68,8 @@ public:
 		PASS_RASTER,
 		PASS_SHADOW,
 		PASS_SUN_RAYS,
+		PASS_PROBE_RAYS,
+		PASS_PROBE_SH,
 		PASS_MAX,
 	};
 	enum Draw {
@@ -86,6 +88,8 @@ private:
 		godot::RID local_pts, pinfo, seg_point, world_pts, lit, density, guide_strands, children, child_of;
 		godot::RID world_prev; // last frame's world_pts (motion vectors)
 		godot::RID vis_rays; // sun shadow rays (VisRay per point, traced by Goghot GI)
+		godot::RID probe_rays, probe_sh; // GI probes (hair_probe_*.glsl)
+		bool probes_valid = false; // probe_sh holds history
 		godot::RID shadow_pts; // shadow proxy: points texture (SHADOW_TEX_WIDTH wide)
 		godot::PackedInt32Array shadow_segments; // first point of each segment
 		bool has_prev = false;
@@ -109,6 +113,7 @@ private:
 	uint32_t params_cap = 0, segs_cap = 0, tiles_cap = 0, entries_cap = 0;
 	std::unordered_map<uint64_t, GPUHair> gpu; // by GoghotHair node id
 	bool ready = false;
+	uint32_t frame_counter = 0;
 
 	void _create_resources();
 	void _free_resources();

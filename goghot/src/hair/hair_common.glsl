@@ -6,6 +6,9 @@
 #define TILE 8 // raster tile (pixels); one workgroup per tile
 #define SUN_RAY_OFFSET 0.005 // m: sun shadow rays start this far toward the light (off the scalp)
 #define HAIR_SCENE_SHADOW 2u // info.w: the scene's sun shadow on the hair is traced (hair_sun_rays.glsl)
+#define HAIR_GI_PROBES 4u // info.w: ambient from the hair's GI probes (hair_probe_*.glsl) instead of the sky SH
+#define PROBE_RES 4 // GI probes per axis over the hair's voxel grid
+#define PROBE_RAYS 64 // rays per probe per frame
 #define SHADOW_TEX_WIDTH 4096 // texels per row of the shadow proxy point texture
 #define MAX_TILES_PER_SEG 256
 #define DENSITY_SCALE 4096.0 // fixed point of the voxel density
@@ -84,4 +87,11 @@ bool voxel_inside(ivec3 v) {
 
 uint voxel_index(ivec3 v) {
 	return uint(v.x + VOX * (v.y + VOX * v.z));
+}
+
+// GI probe p (0..PROBE_RES^3-1): world center.
+vec3 probe_center(uint p, HairParams h) {
+	uvec3 c = uvec3(p % uint(PROBE_RES), (p / uint(PROBE_RES)) % uint(PROBE_RES), p / uint(PROBE_RES * PROBE_RES));
+	float cell = float(VOX) * h.vox_origin.w / float(PROBE_RES);
+	return h.vox_origin.xyz + (vec3(c) + 0.5) * cell;
 }

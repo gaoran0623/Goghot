@@ -16,6 +16,7 @@ layout(set = 0, binding = 3, std430) restrict readonly buffer WorldPoints { vec4
 layout(set = 0, binding = 4, std430) restrict readonly buffer Density { uint density[]; };
 layout(set = 0, binding = 5, std430) restrict writeonly buffer Lit { uvec2 lit[]; }; // packed half rgb
 layout(set = 0, binding = 6, std430) restrict readonly buffer VisRays { vec4 vis_rays[]; }; // origin, dir (w: light passed)
+layout(set = 0, binding = 7, std430) restrict readonly buffer ProbeSH { vec4 probe_sh[]; }; // hair_probe_sh.glsl
 
 float fibers_toward(vec3 p, vec3 dir, HairParams h) {
 	float vs = h.vox_origin.w;
@@ -99,6 +100,30 @@ vec3 sh_irradiance(vec3 n, HairParams h) {
 	return max(e, vec3(0.0)) / PI;
 }
 
+// Irradiance / PI from the hair's GI probes (L1 radiance SH), trilinear over the valid probes.
+vec3 probe_irradiance(vec3 p, vec3 n, HairParams h) {
+	float cell = float(VOX) * h.vox_origin.w / float(PROBE_RES);
+	vec3 g = clamp((p - h.vox_origin.xyz) / cell - 0.5, vec3(0.0), vec3(float(PROBE_RES - 1)));
+	ivec3 i0 = min(ivec3(floor(g)), ivec3(PROBE_RES - 2));
+	vec3 f = g - vec3(i0);
+	vec3 sh[4] = vec3[4](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+	float wsum = 0.0;
+	for (int c = 0; c < 8; c++) {
+		ivec3 o = ivec3(c & 1, (c >> 1) & 1, c >> 2);
+		ivec3 q = i0 + o;
+		uint idx = uint(q.x + PROBE_RES * (q.y + PROBE_RES * q.z));
+		vec3 t = mix(1.0 - f, f, vec3(o));
+		float w = t.x * t.y * t.z * (probe_sh[idx * 4u].w + 1e-3);
+		for (int k = 0; k < 4; k++) {
+			sh[k] += probe_sh[idx * 4u + uint(k)].rgb * w;
+		}
+		wsum += w;
+	}
+	const float c0 = 0.886227, c1 = 1.023328;
+	vec3 e = (c0 * sh[0] + c1 * (sh[1] * n.y + sh[2] * n.z + sh[3] * n.x)) / max(wsum, 1e-6);
+	return max(e, vec3(0.0)) / PI;
+}
+
 void main() {
 	HairParams h = hairs[pc.hair];
 	uint i = gl_GlobalInvocationID.x;
@@ -146,7 +171,8 @@ void main() {
 	if ((h.info.w & 1u) != 0u) {
 		float n = fibers_toward(p, out_dir, h);
 		float occ = mix(1.0, exp(-sigma * 0.5 * n), h.shape.z);
-		vec3 e = sh_irradiance(normalize(out_dir + V), h);
+		vec3 en = normalize(out_dir + V);
+		vec3 e = (h.info.w & HAIR_GI_PROBES) != 0u ? probe_irradiance(p, en, h) : sh_irradiance(en, h);
 		color += e * (base + 0.04) * occ; // diffuse-like + a faint sheen
 	}
 	uint dbg = h.info.w >> 8;
