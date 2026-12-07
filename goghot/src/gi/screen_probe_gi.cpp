@@ -905,6 +905,14 @@ bool GoghotScreenProbeGI::trace_visibility(const RID &p_vis_rays, uint32_t p_cou
 	return true;
 }
 
+bool GoghotScreenProbeGI::trace_radiance(const RID &p_rays, uint32_t p_count) {
+	if (!world_rays_ready || p_count == 0 || !frame_ubo.is_valid()) {
+		return false;
+	}
+	world.trace(frame_ubo, probes, rays, counter, rays, refl_rays, ray_dirs, ao_rays, ray_hits, p_rays, p_count, 3);
+	return true;
+}
+
 void GoghotScreenProbeGI::reset_history() {
 	has_history = false;
 }

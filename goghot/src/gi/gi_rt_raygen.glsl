@@ -212,10 +212,25 @@ void vis_ray(uint i) {
 	vis_rays[i].d.w = launch_mode.x == 2u ? vis : (vis > 0.5 ? 1.0 : 0.0); // 2: fraction (glass)
 }
 
+// Radiance ray of another effect (strand hair probes), in the VisRay buffer: o.xyz / d.xyz in, o.w < 0 skips;
+// out: o = (radiance, 2 if it hit a back face (origin inside geometry) else 1).
+void radiance_ray(uint i) {
+	VisRay v = vis_rays[i];
+	if (v.o.w < 0.0) {
+		return;
+	}
+	vec3 rad = shade_simple(v.o.xyz, v.d.xyz);
+	vis_rays[i].o = vec4(rad, (hit.t >= 0.0 && hit.backface > 0.5) ? 2.0 : 1.0);
+}
+
 void main() {
 	uint ray_index = gl_LaunchIDEXT.x;
 	if (launch_mode.x == 1u || launch_mode.x == 2u) {
 		vis_ray(ray_index);
+		return;
+	}
+	if (launch_mode.x == 3u) {
+		radiance_ray(ray_index);
 		return;
 	}
 	if (fr.ao_grid.z != 0 && ray_index >= uint(fr.ao_grid.w)) {

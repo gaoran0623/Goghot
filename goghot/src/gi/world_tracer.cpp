@@ -985,7 +985,7 @@ void GIWorldTracer::trace(const RID &p_frame_ubo, const RID &p_probes, const RID
 	PackedByteArray mode;
 	mode.resize(16);
 	mode.fill(0);
-	mode.encode_u32(0, p_mode); // raygen: 0 main launch, 1 ReSTIR spatial visibility rays, 2 visibility fraction
+	mode.encode_u32(0, p_mode); // raygen: 0 main launch, 1 ReSTIR spatial visibility rays, 2 visibility fraction, 3 radiance
 	rd->buffer_update(launch_mode_buffer, 0, 16, mode);
 	RID uset = UniformSetCacheRD::get_cache(rt_shader, 0, us);
 	const int64_t list = rd->raytracing_list_begin();

@@ -204,6 +204,8 @@ public:
 	// the fraction of light passed. Returns false (nothing traced) when the view has no tier A world tracer.
 	bool has_world_rays() const { return world_rays_ready; }
 	bool trace_visibility(const godot::RID &p_vis_rays, uint32_t p_count);
+	// Same for radiance rays (gi_rt_raygen.glsl radiance_ray): emission + direct + cached indirect at the hit, sky on a miss.
+	bool trace_radiance(const godot::RID &p_rays, uint32_t p_count);
 	void reset_history();
 
 #define GOGHOT_PROP(m_type, m_name)            \
