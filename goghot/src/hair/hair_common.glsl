@@ -13,13 +13,17 @@
 #define SHADOW_TEX_WIDTH 4096 // texels per row of the shadow proxy point texture
 #define MAX_TILES_PER_SEG 256
 #define DENSITY_SCALE 4096.0 // fixed point of the voxel density
+#define MAX_HAIR_LIGHTS 4 // local lights (omni / spot / area) per hair, the strongest at the hair
+#define HAIR_LIGHT_OMNI 0.0
+#define HAIR_LIGHT_SPOT 1.0
+#define HAIR_LIGHT_AREA 2.0
 
 struct HairParams {
 	mat4 xform; // hair local -> world
 	vec4 vox_origin; // xyz: world position of voxel (0,0,0) corner, w: voxel size (m)
 	vec4 base_color; // linear rgb, w: roughness
 	vec4 sun_dir; // xyz: direction toward the light (world), w: 1 = has light
-	vec4 sun_color; // rgb: light radiance scale (same units as the scene lights), w: unused
+	vec4 sun_color; // rgb: light radiance scale (same units as the scene lights), w: local light count
 	vec4 shape; // x: fiber opacity, y: shadow density (extinction per fiber crossed), z: ambient occlusion strength, w: width scale
 	vec4 lod; // x: strand rank threshold (kept fraction * 256), y: width factor of the kept strands
 	uvec4 info; // x: points, y: segments, z: first global segment, w: bit 0 has SH, bits 8+: debug view (1 sun transmittance, 2 sun specular, 3 fibers to sun)
@@ -27,6 +31,9 @@ struct HairParams {
 	mat4 scalp_xform; // scalp mesh space -> world (HAIR_SCALP)
 	vec4 sim0; // xyz: gravity (m/s^2), w: time step (s) (hair_sim.glsl)
 	vec4 sim1; // x: global shape stiffness, y: local shape stiffness, z: damping (per 1/60 s), w: dt / last dt
+	// Local lights, 4 vec4 each: position, 1 / range | color (scene light units), decay | shining direction, - |
+	// spot cos angle, spot attenuation, type (HAIR_LIGHT_*), -.
+	vec4 lights[MAX_HAIR_LIGHTS * 4];
 };
 
 struct Frame {

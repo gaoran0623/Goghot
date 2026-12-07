@@ -1,5 +1,6 @@
 // Per strand point lighting (lighting is separate from rasterization: the raster interpolates these colors).
-// Direct light: Marschner R / TT / TRT lobes (Karis 2016 approximations) + a multiple scattering term,
+// Direct light (sun + local omni / spot / area lights): Marschner R / TT / TRT lobes (Karis 2016 approximations)
+// + a multiple scattering term,
 // shadowed by the fibers between the point and the light (voxel density march -> fibers crossed).
 // Ambient: sky SH irradiance, occluded by the fibers toward the outside of the hair.
 layout(local_size_x = 64) in;
@@ -18,11 +19,13 @@ layout(set = 0, binding = 5, std430) restrict writeonly buffer Lit { uvec2 lit[]
 layout(set = 0, binding = 6, std430) restrict readonly buffer VisRays { vec4 vis_rays[]; }; // origin, dir (w: light passed)
 layout(set = 0, binding = 7, std430) restrict readonly buffer ProbeSH { vec4 probe_sh[]; }; // hair_probe_sh.glsl
 
-float fibers_toward(vec3 p, vec3 dir, HairParams h) {
+// Fibers crossed from p along dir, up to max_dist (a local light inside the hair's bounds).
+float fibers_toward(vec3 p, vec3 dir, HairParams h, float max_dist) {
 	float vs = h.vox_origin.w;
 	float n = 0.0;
 	vec3 q = p + dir * vs; // skip the point's own voxel
-	for (int s = 0; s < 2 * VOX; s++) {
+	int steps = min(2 * VOX, int(max_dist / vs));
+	for (int s = 0; s < steps; s++) {
 		ivec3 v = voxel_of(q, h);
 		if (!voxel_inside(v)) {
 			break;
@@ -124,6 +127,18 @@ vec3 probe_irradiance(vec3 p, vec3 n, HairParams h) {
 	return max(e, vec3(0.0)) / PI;
 }
 
+// Light arriving from direction L (toward the light), radiance scale c: single scattering through the fibers
+// that are not crossed, multiple scattering forward through them, tinted by the fiber color each crossing (dual
+// scattering's global term, simplified), and a diffuse-like Kajiya-Kay wrap on the fiber.
+vec3 direct_light(vec3 c, float n, vec3 base, float roughness, float sigma, vec3 T, vec3 V, vec3 L) {
+	float direct_t = exp(-sigma * n);
+	vec3 ms_t = exp(-sigma * 0.35 * n) * pow(max(base, vec3(1e-3)), vec3(0.5 * n * sigma));
+	vec3 spec = marschner(base, roughness, T, V, L);
+	float kajiya = sqrt(max(1.0 - dot(T, L) * dot(T, L), 0.0));
+	vec3 diffuse = base * kajiya * (1.0 / PI);
+	return c * (spec * direct_t + diffuse * ms_t);
+}
+
 void main() {
 	HairParams h = hairs[pc.hair];
 	uint i = gl_GlobalInvocationID.x;
@@ -151,25 +166,49 @@ void main() {
 
 	if (h.sun_dir.w > 0.0) {
 		vec3 L = normalize(h.sun_dir.xyz);
-		float n = fibers_toward(p, L, h);
+		float n = fibers_toward(p, L, h, 1e30);
 		// The scene's shadow (head, body, buildings), traced by Goghot GI.
 		float scene_vis = 1.0;
 		if ((h.info.w & HAIR_SCENE_SHADOW) != 0u) {
 			float v = vis_rays[i * 2u + 1u].w;
 			scene_vis = v < 0.0 ? 1.0 : v;
 		}
-		// Single scattering: only light that crossed no fiber; multiple scattering: forward scattered through
-		// the fibers, tinted by the fiber color each crossing (dual scattering's global term, simplified).
-		float direct_t = exp(-sigma * n);
-		vec3 ms_t = exp(-sigma * 0.35 * n) * pow(max(base, vec3(1e-3)), vec3(0.5 * n * sigma));
-		vec3 spec = marschner(base, roughness, T, V, L);
-		// Diffuse-like multiple scattering inside the hair (Kajiya-Kay wrap on the fiber).
-		float kajiya = sqrt(max(1.0 - dot(T, L) * dot(T, L), 0.0));
-		vec3 diffuse = base * kajiya * (1.0 / PI);
-		color += h.sun_color.rgb * scene_vis * (spec * direct_t + diffuse * ms_t);
+		color += direct_light(h.sun_color.rgb * scene_vis, n, base, roughness, sigma, T, V, L);
+	}
+	// Local lights: Godot's distance attenuation and spot cone; an area light as a one-sided point light at its
+	// center (its intensity falls off with the cosine to its normal). Shadowed by the hair only.
+	uint light_count = min(uint(h.sun_color.w + 0.5), uint(MAX_HAIR_LIGHTS));
+	for (uint k = 0u; k < light_count; k++) {
+		vec4 l0 = h.lights[k * 4u];
+		vec4 l1 = h.lights[k * 4u + 1u];
+		vec4 l2 = h.lights[k * 4u + 2u];
+		vec4 l3 = h.lights[k * 4u + 3u];
+		vec3 lv = l0.xyz - p;
+		float d = length(lv);
+		if (d < 1e-4) {
+			continue;
+		}
+		vec3 L = lv / d;
+		float nd = d * l0.w;
+		nd *= nd;
+		nd *= nd;
+		nd = max(1.0 - nd, 0.0);
+		float att = nd * nd * pow(d, -l1.w);
+		if (l3.z == HAIR_LIGHT_SPOT) {
+			float scos = max(dot(-L, l2.xyz), l3.x);
+			float rim = max(1e-4, (1.0 - scos) / (1.0 - l3.x));
+			att *= 1.0 - pow(rim, l3.y);
+		} else if (l3.z == HAIR_LIGHT_AREA) {
+			att *= max(dot(-L, l2.xyz), 0.0);
+		}
+		if (att <= 0.0) {
+			continue;
+		}
+		float n = fibers_toward(p, L, h, d);
+		color += direct_light(l1.rgb * att, n, base, roughness, sigma, T, V, L);
 	}
 	if ((h.info.w & 1u) != 0u) {
-		float n = fibers_toward(p, out_dir, h);
+		float n = fibers_toward(p, out_dir, h, 1e30);
 		float occ = mix(1.0, exp(-sigma * 0.5 * n), h.shape.z);
 		vec3 en = normalize(out_dir + V);
 		vec3 e = (h.info.w & HAIR_GI_PROBES) != 0u ? probe_irradiance(p, en, h) : sh_irradiance(en, h);
@@ -178,7 +217,7 @@ void main() {
 	uint dbg = h.info.w >> 8;
 	if (dbg != 0u && h.sun_dir.w > 0.0) {
 		vec3 L = normalize(h.sun_dir.xyz);
-		float n = fibers_toward(p, L, h);
+		float n = fibers_toward(p, L, h, 1e30);
 		color = dbg == 1u ? vec3(exp(-sigma * n)) : dbg == 2u ? marschner(base, roughness, T, V, L) * h.sun_color.rgb : vec3(n * 0.05);
 	}
 	lit[i] = uvec2(packHalf2x16(color.rg), packHalf2x16(vec2(color.b, 0.0)));

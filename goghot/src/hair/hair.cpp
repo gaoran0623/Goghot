@@ -11,7 +11,10 @@
 #include <godot_cpp/classes/camera_attributes.hpp>
 #include <godot_cpp/classes/camera_attributes_physical.hpp>
 #include <godot_cpp/classes/compositor.hpp>
+#include <godot_cpp/classes/area_light3d.hpp>
 #include <godot_cpp/classes/directional_light3d.hpp>
+#include <godot_cpp/classes/omni_light3d.hpp>
+#include <godot_cpp/classes/spot_light3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/environment.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
@@ -70,6 +73,7 @@ namespace goghot {
 
 static constexpr double Math_PI_CONST = 3.14159265358979323846;
 static constexpr int VOX = 64; // hair_common.glsl
+static constexpr int MAX_HAIR_LIGHTS = 4; // hair_common.glsl
 static constexpr int TILE = 8;
 
 // Layouts of hair_common.glsl (std430).
@@ -86,8 +90,9 @@ struct HairParamsGPU {
 	float scalp_xform[16];
 	float sim0[4];
 	float sim1[4];
+	float lights[MAX_HAIR_LIGHTS * 4][4];
 };
-static_assert(sizeof(HairParamsGPU) == 416, "HairParams layout");
+static_assert(sizeof(HairParamsGPU) == 416 + MAX_HAIR_LIGHTS * 64, "HairParams layout");
 
 struct FrameGPU {
 	float view_proj[16];
@@ -773,6 +778,9 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 		p.sun_color[0] = s.sun_color.r;
 		p.sun_color[1] = s.sun_color.g;
 		p.sun_color[2] = s.sun_color.b;
+		const int light_count = MIN(int(s.local_lights.size() / 16), MAX_HAIR_LIGHTS);
+		p.sun_color[3] = float(light_count);
+		memcpy(p.lights, s.local_lights.ptr(), size_t(light_count) * 16 * sizeof(float));
 		p.shape[0] = CLAMP(s.fiber_opacity, 0.0f, 1.0f);
 		p.shape[1] = MAX(s.shadow_density, 0.0f);
 		p.shape[2] = CLAMP(s.ambient_occlusion, 0.0f, 1.0f);
@@ -1249,6 +1257,78 @@ static float exposure_scale_of(Viewport *p_vp, bool &r_physical) {
 	return scale;
 }
 
+// The strongest omni / spot / area lights at the hair (Godot's light energy conventions, light_storage.cpp).
+void GoghotHair::_collect_local_lights(HairFrameState &r_state, float p_exposure, bool p_physical) {
+	const uint64_t now = Time::get_singleton()->get_ticks_usec();
+	if (now >= local_light_search_usec) {
+		local_light_search_usec = now + 500000;
+		local_light_ids.clear();
+		TypedArray<Node> lights = get_tree()->get_root()->find_children("*", "Light3D", true, false);
+		for (int i = 0; i < lights.size(); i++) {
+			Light3D *l = Object::cast_to<Light3D>(Object::cast_to<Node>(lights[i]));
+			if (l && (Object::cast_to<OmniLight3D>(l) || Object::cast_to<SpotLight3D>(l) || Object::cast_to<AreaLight3D>(l))) {
+				local_light_ids.push_back(ObjectID(l->get_instance_id()));
+			}
+		}
+	}
+	struct Cand {
+		float score;
+		float v[16];
+	};
+	std::vector<Cand> cands;
+	const AABB box = r_state.world_aabb;
+	for (const ObjectID &id : local_light_ids) {
+		Light3D *l = Object::cast_to<Light3D>(ObjectDB::get_instance(uint64_t(id)));
+		if (l == nullptr || !l->is_inside_tree() || !l->is_visible_in_tree() || l->is_editor_only()) {
+			continue;
+		}
+		const Transform3D t = l->get_global_transform();
+		const float range = MAX(l->get_param(Light3D::PARAM_RANGE), 0.001f);
+		AreaLight3D *area = Object::cast_to<AreaLight3D>(l);
+		SpotLight3D *spot = Object::cast_to<SpotLight3D>(l);
+		Vector2 area_size = area ? area->get_area_size() : Vector2();
+		// Nearest point of the hair bounds: out of range -> skipped.
+		const Vector3 q = t.origin.clamp(box.position, box.get_end());
+		const float dist = t.origin.distance_to(q);
+		if (dist >= range + 0.5f * area_size.length()) {
+			continue;
+		}
+		float e = l->get_param(Light3D::PARAM_ENERGY) * p_exposure;
+		Color c = l->get_color().srgb_to_linear();
+		if (p_physical) {
+			e *= l->get_param(Light3D::PARAM_INTENSITY);
+			e *= area ? 1.0f / (2.0f * float(Math_PI_CONST)) : spot ? 1.0f / float(Math_PI_CONST) : 1.0f / (4.0f * float(Math_PI_CONST));
+			c *= l->get_correlated_color().srgb_to_linear();
+		} else {
+			e *= float(Math_PI_CONST);
+		}
+		if (area && !area->is_area_normalizing_energy()) {
+			e *= area_size.x * area_size.y; // radiance * area: the intensity of the point light it becomes
+		}
+		if (e <= 0.0f) {
+			continue; // negative (subtractive) lights are not supported
+		}
+		const float decay = l->get_param(Light3D::PARAM_ATTENUATION);
+		const Vector3 dir = -t.basis.get_column(2).normalized(); // shining direction
+		float nd = dist / range;
+		nd = MAX(1.0f - nd * nd * nd * nd, 0.0f);
+		Cand cd;
+		cd.score = MAX(c.r, MAX(c.g, c.b)) * e * nd * nd * Math::pow(MAX(dist, 0.05f), -decay);
+		const float type = area ? 2.0f : spot ? 1.0f : 0.0f;
+		const float cos_angle = spot ? Math::cos(Math::deg_to_rad(float(l->get_param(Light3D::PARAM_SPOT_ANGLE)))) : 0.0f;
+		const float v[16] = { t.origin.x, t.origin.y, t.origin.z, 1.0f / range, c.r * e, c.g * e, c.b * e, decay, dir.x, dir.y, dir.z, 0.0f,
+			MIN(cos_angle, 0.9999f), spot ? float(l->get_param(Light3D::PARAM_SPOT_ATTENUATION)) : 0.0f, type, 0.0f };
+		memcpy(cd.v, v, sizeof(v));
+		cands.push_back(cd);
+	}
+	std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.score > b.score; });
+	const int n = MIN(int(cands.size()), MAX_HAIR_LIGHTS);
+	r_state.local_lights.resize(n * 16);
+	for (int i = 0; i < n; i++) {
+		memcpy(r_state.local_lights.ptrw() + i * 16, cands[i].v, sizeof(cands[i].v));
+	}
+}
+
 void GoghotHair::_attach_effect() {
 	Viewport *vp = get_viewport();
 	if (vp == nullptr || Engine::get_singleton()->is_editor_hint()) {
@@ -1388,6 +1468,7 @@ void GoghotHair::_publish() {
 		// Godot's directional light: radiance * n.l with this energy; our lobes are per steradian -> * PI.
 		s.sun_color = c * (e * float(Math_PI_CONST));
 	}
+	_collect_local_lights(s, exposure, physical);
 	// Ambient: Goghot GI's sky SH when GI runs, otherwise the Environment's ambient color.
 	PotatoEaterGI *gi = gi_id.is_valid() ? Object::cast_to<PotatoEaterGI>(ObjectDB::get_instance(uint64_t(gi_id))) : nullptr;
 	if (gi == nullptr && now >= gi_search_usec) {

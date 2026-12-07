@@ -55,6 +55,8 @@ struct HairFrameState {
 	bool has_sun = false;
 	godot::Vector3 sun_dir; // toward the light
 	godot::Color sun_color; // scene light units
+	// Local lights (omni / spot / area), the strongest at the hair: 16 floats each (hair_common.glsl lights).
+	godot::PackedFloat32Array local_lights;
 	godot::PackedColorArray sky_sh; // 9 coefficients or empty
 	godot::Color ambient; // used when sky_sh is empty
 	// Guide strand dynamics (hair_sim.glsl).
@@ -233,6 +235,9 @@ class GoghotHair : public godot::Node3D {
 	godot::ObjectID light_id;
 	godot::ObjectID gi_id;
 	uint64_t light_search_usec = 0;
+	std::vector<godot::ObjectID> local_light_ids; // omni / spot / area lights of the scene (refreshed periodically)
+	uint64_t local_light_search_usec = 0;
+	void _collect_local_lights(HairFrameState &r_state, float p_exposure, bool p_physical);
 	uint64_t gi_search_usec = 0;
 	HairFrameState last_state;
 	void _publish();
