@@ -3,6 +3,7 @@
 #include "hair_data.h"
 
 #include <godot_cpp/classes/compositor_effect.hpp>
+#include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/shader_material.hpp>
 #include <godot_cpp/classes/texture2drd.hpp>
@@ -17,12 +18,25 @@
 
 namespace goghot {
 
+// Guide strand roots bound to a scalp mesh surface (rest pose), built by GoghotHair on the main thread.
+struct ScalpBinding {
+	uint64_t version = 0;
+	int surface = 0;
+	godot::PackedFloat32Array rest_positions; // scalp surface vertices (mesh space), 3 floats each
+	godot::PackedInt32Array strand_tris; // 3 scalp vertices per guide strand (its root triangle)
+	godot::PackedFloat32Array local; // 4 per guide point: position in its root triangle's frame, width
+};
+
 // What the render thread needs of one hair this frame (published by GoghotHair on the main thread).
 struct HairFrameState {
 	uint64_t node_id = 0;
 	godot::Ref<GoghotHairData> data;
-	godot::Transform3D xform;
+	godot::Transform3D xform; // with a scalp: follows the scalp's dominant bone
 	godot::AABB world_aabb;
+	std::shared_ptr<const ScalpBinding> scalp; // or null
+	godot::RID scalp_instance; // RenderingServer instance of the scalp mesh
+	godot::Transform3D scalp_xform; // scalp mesh space -> world
+	bool scalp_deformed = false; // skinned / blend shapes: read Godot's deformed vertex buffer
 	godot::Color base_color;
 	float roughness = 0.35f;
 	float width_scale = 1.0f;
@@ -70,6 +84,7 @@ public:
 		PASS_SUN_RAYS,
 		PASS_PROBE_RAYS,
 		PASS_PROBE_SH,
+		PASS_SCALP,
 		PASS_MAX,
 	};
 	enum Draw {
@@ -90,6 +105,9 @@ private:
 		godot::RID vis_rays; // sun shadow rays (VisRay per point, traced by Goghot GI)
 		godot::RID probe_rays, probe_sh; // GI probes (hair_probe_*.glsl)
 		bool probes_valid = false; // probe_sh holds history
+		godot::RID strand_of, strand_tris, strand_frames, scalp_rest; // scalp binding
+		uint32_t guide_strands_n = 0;
+		int scalp_surface = -1; // >= 0: bound
 		godot::RID shadow_pts; // shadow proxy: points texture (SHADOW_TEX_WIDTH wide)
 		godot::PackedInt32Array shadow_segments; // first point of each segment
 		bool has_prev = false;
@@ -118,9 +136,9 @@ private:
 	void _create_resources();
 	void _free_resources();
 	void _free_gpu_hair(GPUHair &p_h);
-	bool _upload(GPUHair &p_h, const godot::Ref<GoghotHairData> &p_data, int p_children);
-	static uint64_t _version_key(const godot::Ref<GoghotHairData> &p_data, int p_children) {
-		return ((uint64_t(p_data->get_instance_id()) * 0x9E3779B97F4A7C15ull) ^ p_data->get_version()) + uint64_t(p_children) * 0xBF58476D1CE4E5B9ull;
+	bool _upload(GPUHair &p_h, const godot::Ref<GoghotHairData> &p_data, int p_children, const ScalpBinding *p_scalp);
+	static uint64_t _version_key(const godot::Ref<GoghotHairData> &p_data, int p_children, const ScalpBinding *p_scalp) {
+		return ((uint64_t(p_data->get_instance_id()) * 0x9E3779B97F4A7C15ull) ^ p_data->get_version()) + uint64_t(p_children) * 0xBF58476D1CE4E5B9ull + (p_scalp ? p_scalp->version * 0x94D049BB133111EBull : 0ull);
 	}
 	void _ensure(godot::RID &p_buf, uint32_t &p_cap, uint32_t p_need, uint32_t p_stride);
 
@@ -170,6 +188,18 @@ class GoghotHair : public godot::Node3D {
 	float lod_target_width = 0.5f; // px: thinner fibers are traded for fewer, wider ones
 	float lod_min_fraction = 0.1f;
 	bool cast_shadow = true;
+	godot::NodePath scalp_path;
+
+	// Scalp binding (built when the scalp or the data changes, or by bind_to_scalp()).
+	std::shared_ptr<const ScalpBinding> scalp_binding;
+	godot::NodePath bound_scalp_path;
+	uint64_t bound_data_version = 0;
+	godot::ObjectID bound_data_id;
+	godot::Transform3D bind_hair_xform; // hair global transform at bind time
+	godot::Transform3D bind_follow; // dominant bone (or scalp) world transform at bind time
+	int follow_bind = -1; // skin bind index of the dominant bone, -1: the scalp node's transform
+	bool _bind_scalp();
+	bool _follow_xform(godot::MeshInstance3D *p_mi, godot::Transform3D &r_xform) const;
 
 	// Shadow-only proxy mesh: the strands drawn into the engine's shadow maps (one frame behind the hair).
 	godot::RID shadow_instance, shadow_mesh;
@@ -212,6 +242,9 @@ public:
 	float get_lod_target_width() const { return lod_target_width; }
 	void set_lod_min_fraction(float p_v) { lod_min_fraction = p_v; }
 	float get_lod_min_fraction() const { return lod_min_fraction; }
+	void set_scalp(const godot::NodePath &p_v) { scalp_path = p_v; }
+	godot::NodePath get_scalp() const { return scalp_path; }
+	bool bind_to_scalp() { return _bind_scalp(); }
 	void set_cast_shadow(bool p_v) { cast_shadow = p_v; }
 	bool get_cast_shadow() const { return cast_shadow; }
 	void set_children_per_strand(int p_v) { children_per_strand = p_v; }

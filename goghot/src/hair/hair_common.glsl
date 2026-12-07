@@ -7,6 +7,7 @@
 #define SUN_RAY_OFFSET 0.005 // m: sun shadow rays start this far toward the light (off the scalp)
 #define HAIR_SCENE_SHADOW 2u // info.w: the scene's sun shadow on the hair is traced (hair_sun_rays.glsl)
 #define HAIR_GI_PROBES 4u // info.w: ambient from the hair's GI probes (hair_probe_*.glsl) instead of the sky SH
+#define HAIR_SCALP 8u // info.w: guide strands follow their root triangle on a scalp mesh (hair_scalp.glsl)
 #define PROBE_RES 4 // GI probes per axis over the hair's voxel grid
 #define PROBE_RAYS 64 // rays per probe per frame
 #define SHADOW_TEX_WIDTH 4096 // texels per row of the shadow proxy point texture
@@ -23,6 +24,7 @@ struct HairParams {
 	vec4 lod; // x: strand rank threshold (kept fraction * 256), y: width factor of the kept strands
 	uvec4 info; // x: points, y: segments, z: first global segment, w: bit 0 has SH, bits 8+: debug view (1 sun transmittance, 2 sun specular, 3 fibers to sun)
 	vec4 sh[9]; // sky radiance L2 SH (linear, world), when info.w
+	mat4 scalp_xform; // scalp mesh space -> world (HAIR_SCALP)
 };
 
 struct Frame {

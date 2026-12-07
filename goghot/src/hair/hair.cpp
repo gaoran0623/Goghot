@@ -29,6 +29,9 @@
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/shader.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
+#include <godot_cpp/classes/array_mesh.hpp>
+#include <godot_cpp/classes/skeleton3d.hpp>
+#include <godot_cpp/classes/skin.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/uniform_set_cache_rd.hpp>
 #include <godot_cpp/classes/viewport.hpp>
@@ -48,6 +51,7 @@
 #include "hair/hair_sun_rays.glsl.gen.h"
 #include "hair/hair_probe_rays.glsl.gen.h"
 #include "hair/hair_probe_sh.glsl.gen.h"
+#include "hair/hair_scalp.glsl.gen.h"
 #include "hair/hair_shadow_mesh.glsl.gen.h"
 #include "hair/hair_light.glsl.gen.h"
 #include "hair/hair_prep.glsl.gen.h"
@@ -75,8 +79,9 @@ struct HairParamsGPU {
 	float lod[4];
 	uint32_t info[4];
 	float sh[9][4];
+	float scalp_xform[16];
 };
-static_assert(sizeof(HairParamsGPU) == 320, "HairParams layout");
+static_assert(sizeof(HairParamsGPU) == 384, "HairParams layout");
 
 struct FrameGPU {
 	float view_proj[16];
@@ -169,7 +174,7 @@ void GoghotHairEffect::_create_resources() {
 	if (rd == nullptr) {
 		return;
 	}
-	const char *bodies[PASS_MAX] = { HAIR_XFORM_GLSL, HAIR_INTERP_GLSL, HAIR_LIGHT_GLSL, HAIR_PREP_GLSL, HAIR_SCAN_GLSL, HAIR_BIN_GLSL, HAIR_RASTER_GLSL, HAIR_SHADOW_GLSL, HAIR_SUN_RAYS_GLSL, HAIR_PROBE_RAYS_GLSL, HAIR_PROBE_SH_GLSL };
+	const char *bodies[PASS_MAX] = { HAIR_XFORM_GLSL, HAIR_INTERP_GLSL, HAIR_LIGHT_GLSL, HAIR_PREP_GLSL, HAIR_SCAN_GLSL, HAIR_BIN_GLSL, HAIR_RASTER_GLSL, HAIR_SHADOW_GLSL, HAIR_SUN_RAYS_GLSL, HAIR_PROBE_RAYS_GLSL, HAIR_PROBE_SH_GLSL, HAIR_SCALP_GLSL };
 	for (int i = 0; i < PASS_MAX; i++) {
 		Ref<RDShaderSource> src;
 		src.instantiate();
@@ -218,7 +223,7 @@ void GoghotHairEffect::_create_resources() {
 }
 
 void GoghotHairEffect::_free_gpu_hair(GPUHair &p_h) {
-	for (RID *r : { &p_h.local_pts, &p_h.pinfo, &p_h.seg_point, &p_h.world_pts, &p_h.world_prev, &p_h.vis_rays, &p_h.probe_rays, &p_h.probe_sh, &p_h.lit, &p_h.density, &p_h.guide_strands, &p_h.children, &p_h.child_of }) {
+	for (RID *r : { &p_h.local_pts, &p_h.pinfo, &p_h.seg_point, &p_h.world_pts, &p_h.world_prev, &p_h.vis_rays, &p_h.probe_rays, &p_h.probe_sh, &p_h.strand_of, &p_h.strand_tris, &p_h.strand_frames, &p_h.scalp_rest, &p_h.lit, &p_h.density, &p_h.guide_strands, &p_h.children, &p_h.child_of }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
 		}
@@ -232,6 +237,7 @@ void GoghotHairEffect::_free_gpu_hair(GPUHair &p_h) {
 	p_h.version = 0;
 	p_h.has_prev = false;
 	p_h.probes_valid = false;
+	p_h.scalp_surface = -1;
 }
 
 void GoghotHairEffect::_free_resources() {
@@ -365,7 +371,7 @@ static void nearest_two(const std::vector<Vector3> &p_roots, std::vector<int> &r
 	}
 }
 
-bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data, int p_children) {
+bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data, int p_children, const ScalpBinding *p_scalp) {
 	_free_gpu_hair(p_h);
 	if (p_data.is_null() || !p_data->is_valid()) {
 		return false;
@@ -561,7 +567,31 @@ bool GoghotHairEffect::_upload(GPUHair &p_h, const Ref<GoghotHairData> &p_data, 
 			ss[k] = sp[k] & 0x3FFFFFFF;
 		}
 	}
-	p_h.version = _version_key(p_data, per);
+	// Scalp binding: guide points in their root triangle's frame (replacing the hair local positions).
+	const bool bound = p_scalp && p_scalp->local.size() == int64_t(guide_points) * 4 && p_scalp->strand_tris.size() == int64_t(strands) * 3 && !p_scalp->rest_positions.is_empty();
+	if (bound) {
+		rd->buffer_update(p_h.local_pts, 0, guide_points * 16, p_scalp->local.to_byte_array());
+		PackedInt32Array strand_of;
+		strand_of.resize(guide_points);
+		PackedInt32Array tris;
+		tris.resize(int64_t(strands) * 4);
+		for (int s = 0; s < strands; s++) {
+			for (int i = offs[s]; i < offs[s + 1]; i++) {
+				strand_of.set(i, s);
+			}
+			for (int j = 0; j < 3; j++) {
+				tris.set(s * 4 + j, p_scalp->strand_tris[s * 3 + j]);
+			}
+			tris.set(s * 4 + 3, 0);
+		}
+		p_h.strand_of = rd->storage_buffer_create(guide_points * 4, strand_of.to_byte_array());
+		p_h.strand_tris = rd->storage_buffer_create(uint32_t(strands) * 16, tris.to_byte_array());
+		p_h.strand_frames = rd->storage_buffer_create(uint32_t(strands) * 64);
+		p_h.scalp_rest = rd->storage_buffer_create(uint32_t(p_scalp->rest_positions.size()) * 4, p_scalp->rest_positions.to_byte_array());
+		p_h.scalp_surface = p_scalp->surface;
+	}
+	p_h.guide_strands_n = uint32_t(strands);
+	p_h.version = _version_key(p_data, per, p_scalp);
 	return true;
 }
 
@@ -619,8 +649,8 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 			continue;
 		}
 		GPUHair &g = gpu[s.node_id];
-		if (g.version != _version_key(s.data, CLAMP(s.children_per_strand, 0, 16))) {
-			if (!_upload(g, s.data, s.children_per_strand)) {
+		if (g.version != _version_key(s.data, CLAMP(s.children_per_strand, 0, 16), s.scalp.get())) {
+			if (!_upload(g, s.data, s.children_per_strand, s.scalp.get())) {
 				continue;
 			}
 			std::lock_guard<std::mutex> lock(states_mutex);
@@ -752,7 +782,8 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 		GoghotScreenProbeGI *gfx = s.gi_effect_id ? Object::cast_to<GoghotScreenProbeGI>(ObjectDB::get_instance(s.gi_effect_id)) : nullptr;
 		items[k].gi = (gfx && gfx->has_world_rays()) ? gfx : nullptr;
 		items[k].sun_rays = items[k].gi && s.has_sun;
-		p.info[3] = 1u | (items[k].sun_rays ? 2u : 0u) | (items[k].gi ? 4u : 0u) | (uint32_t(MAX(s.debug_view, 0)) << 8);
+		p.info[3] = 1u | (items[k].sun_rays ? 2u : 0u) | (items[k].gi ? 4u : 0u) | (items[k].g->scalp_surface >= 0 ? 8u : 0u) | (uint32_t(MAX(s.debug_view, 0)) << 8);
+		store_m(Projection(s.scalp_xform), p.scalp_xform);
 		for (int i = 0; i < 9; i++) {
 			const Color c = s.sky_sh.size() == 9 ? s.sky_sh[i] : (i == 0 ? s.ambient * 3.5449077f : Color(0, 0, 0)); // constant: L00 = c * sqrt(4 pi)
 			p.sh[i][0] = c.r;
@@ -791,6 +822,21 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 	int64_t cl = rd->compute_list_begin();
 	for (size_t k = 0; k < items.size(); k++) {
 		GPUHair &g = *items[k].g;
+		const bool bound = g.scalp_surface >= 0;
+		if (bound) {
+			// This frame's scalp: Godot's deformed vertex buffer when skinned, else the rest positions.
+			RID src = RenderingServer::get_singleton()->instance_surface_get_vertex_buffer_rd_rid(items[k].state->scalp_instance, g.scalp_surface);
+			const bool deformed = src.is_valid() && items[k].state->scalp_deformed;
+			TypedArray<RDUniform> us;
+			us.push_back(buf(0, params_buf));
+			us.push_back(buf(1, deformed ? src : g.scalp_rest));
+			us.push_back(buf(2, g.strand_tris));
+			us.push_back(buf(3, g.strand_frames));
+			dispatch(cl, PASS_SCALP, us, 0, 0);
+			push(cl, uint32_t(k), g.guide_strands_n);
+			rd->compute_list_dispatch(cl, (g.guide_strands_n + 63) / 64, 1, 1);
+			rd->compute_list_add_barrier(cl);
+		}
 		{
 			TypedArray<RDUniform> us;
 			us.push_back(buf(0, params_buf));
@@ -798,6 +844,8 @@ void GoghotHairEffect::_render_callback(int32_t p_effect_callback_type, RenderDa
 			us.push_back(buf(2, g.pinfo));
 			us.push_back(buf(3, g.world_pts));
 			us.push_back(buf(4, g.density));
+			us.push_back(buf(5, bound ? g.strand_of : g.pinfo));
+			us.push_back(buf(6, bound ? g.strand_frames : g.world_pts));
 			dispatch(cl, PASS_XFORM, us, 0, 0);
 			push(cl, uint32_t(k), g.guide_points);
 			rd->compute_list_dispatch(cl, (g.guide_points + 63) / 64, 1, 1);
@@ -1165,6 +1213,27 @@ void GoghotHair::_publish() {
 	s.lod_target_width = lod_target_width;
 	s.lod_min_fraction = lod_min_fraction;
 	s.cast_shadow = cast_shadow;
+	MeshInstance3D *scalp = scalp_path.is_empty() ? nullptr : Object::cast_to<MeshInstance3D>(get_node_or_null(scalp_path));
+	if (scalp && data.is_valid()) {
+		if (!scalp_binding || bound_scalp_path != scalp_path || bound_data_id != ObjectID(data->get_instance_id()) || bound_data_version != data->get_version()) {
+			_bind_scalp();
+		}
+	} else {
+		scalp_binding.reset();
+	}
+	if (scalp && scalp_binding) {
+		s.scalp = scalp_binding;
+		s.scalp_instance = scalp->get_instance();
+		s.scalp_xform = scalp->get_global_transform();
+		Ref<ArrayMesh> am = scalp->get_mesh();
+		s.scalp_deformed = (!scalp->get_skeleton_path().is_empty() && Object::cast_to<Skeleton3D>(scalp->get_node_or_null(scalp->get_skeleton_path()))) || (am.is_valid() && am->get_blend_shape_count() > 0);
+		// The hair as a whole (bounds, child strand offsets) follows the scalp's dominant bone.
+		Transform3D f;
+		if (_follow_xform(scalp, f)) {
+			s.xform = f * bind_follow.affine_inverse() * bind_hair_xform;
+			s.world_aabb = s.xform.xform(data->get_aabb());
+		}
+	}
 
 	Viewport *vp = get_viewport();
 	bool physical = false;
@@ -1222,6 +1291,257 @@ void GoghotHair::_publish() {
 	}
 	last_state = s;
 	GoghotHairEffect::publish(s);
+}
+
+// Closest point on triangle abc to p (Ericson, Real-Time Collision Detection 5.1.5).
+static Vector3 closest_on_triangle(const Vector3 &p, const Vector3 &a, const Vector3 &b, const Vector3 &c) {
+	const Vector3 ab = b - a, ac = c - a, ap = p - a;
+	const float d1 = ab.dot(ap), d2 = ac.dot(ap);
+	if (d1 <= 0.0f && d2 <= 0.0f) {
+		return a;
+	}
+	const Vector3 bp = p - b;
+	const float d3 = ab.dot(bp), d4 = ac.dot(bp);
+	if (d3 >= 0.0f && d4 <= d3) {
+		return b;
+	}
+	const float vc = d1 * d4 - d3 * d2;
+	if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+		return a + ab * (d1 / (d1 - d3));
+	}
+	const Vector3 cp = p - c;
+	const float d5 = ab.dot(cp), d6 = ac.dot(cp);
+	if (d6 >= 0.0f && d5 <= d6) {
+		return c;
+	}
+	const float vb = d5 * d2 - d1 * d6;
+	if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+		return a + ac * (d2 / (d2 - d6));
+	}
+	const float va = d3 * d6 - d5 * d4;
+	if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+		return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+	}
+	const float den = 1.0f / (va + vb + vc);
+	return a + ab * (vb * den) + ac * (vc * den);
+}
+
+// Root triangle frame (must match hair_scalp.glsl): x along ab, z the face normal, origin the centroid.
+static Transform3D triangle_frame(const Vector3 &a, const Vector3 &b, const Vector3 &c) {
+	const Vector3 t = (b - a).normalized();
+	const Vector3 n = (b - a).cross(c - a).normalized();
+	return Transform3D(Basis(t, n.cross(t), n), (a + b + c) / 3.0f);
+}
+
+bool GoghotHair::_follow_xform(MeshInstance3D *p_mi, Transform3D &r_xform) const {
+	if (follow_bind >= 0) {
+		Ref<Skin> skin = p_mi->get_skin();
+		Skeleton3D *skel = Object::cast_to<Skeleton3D>(p_mi->get_node_or_null(p_mi->get_skeleton_path()));
+		if (skin.is_valid() && skel && follow_bind < skin->get_bind_count()) {
+			int bone = skin->get_bind_bone(follow_bind);
+			if (bone < 0) {
+				bone = skel->find_bone(skin->get_bind_name(follow_bind));
+			}
+			if (bone >= 0 && bone < skel->get_bone_count()) {
+				r_xform = skel->get_global_transform() * skel->get_bone_global_pose(bone) * skin->get_bind_pose(follow_bind);
+				return true;
+			}
+		}
+	}
+	r_xform = p_mi->get_global_transform();
+	return true;
+}
+
+bool GoghotHair::_bind_scalp() {
+	scalp_binding.reset();
+	MeshInstance3D *mi = scalp_path.is_empty() ? nullptr : Object::cast_to<MeshInstance3D>(get_node_or_null(scalp_path));
+	Ref<Mesh> mesh = mi ? mi->get_mesh() : Ref<Mesh>();
+	if (mesh.is_null() || data.is_null() || !data->is_valid()) {
+		return false;
+	}
+	bound_scalp_path = scalp_path;
+	bound_data_id = ObjectID(data->get_instance_id());
+	bound_data_version = data->get_version();
+	const Transform3D mx = mi->get_global_transform();
+	const Transform3D hx = get_global_transform();
+	const PackedVector3Array pts = data->get_points();
+	const PackedInt32Array offs = data->get_strand_offsets();
+	const PackedFloat32Array widths = data->get_widths();
+	const int strands = data->get_strand_count();
+	std::vector<Vector3> roots(strands);
+	for (int s = 0; s < strands; s++) {
+		roots[s] = hx.xform(pts[offs[s]]);
+	}
+
+	// Per surface: nearest triangle of every root (vertex grid -> nearest vertex -> its triangles).
+	struct Result {
+		std::vector<int> tri; // per root: first index of the triangle in `idx`
+		double dist = 1e30;
+		PackedVector3Array verts;
+		PackedInt32Array idx;
+		Array arrays;
+	};
+	Result best;
+	int best_surface = -1;
+	for (int si = 0; si < mesh->get_surface_count(); si++) {
+		Ref<ArrayMesh> am = mesh;
+		if (am.is_valid() && am->surface_get_primitive_type(si) != Mesh::PRIMITIVE_TRIANGLES) {
+			continue;
+		}
+		Result r;
+		r.arrays = mesh->surface_get_arrays(si);
+		r.verts = r.arrays[Mesh::ARRAY_VERTEX];
+		r.idx = r.arrays[Mesh::ARRAY_INDEX];
+		const int nv = int(r.verts.size());
+		if (nv < 3) {
+			continue;
+		}
+		if (r.idx.is_empty()) {
+			r.idx.resize(nv - nv % 3);
+			for (int i = 0; i < int(r.idx.size()); i++) {
+				r.idx.set(i, i);
+			}
+		}
+		std::vector<Vector3> wv(nv);
+		AABB box(mx.xform(r.verts[0]), Vector3());
+		for (int i = 0; i < nv; i++) {
+			wv[i] = mx.xform(r.verts[i]);
+			box.expand_to(wv[i]);
+		}
+		std::vector<std::vector<int>> vtris(nv);
+		for (int t = 0; t + 2 < int(r.idx.size()); t += 3) {
+			const Vector3 &a = wv[r.idx[t]], &b = wv[r.idx[t + 1]], &c = wv[r.idx[t + 2]];
+			if ((b - a).cross(c - a).length_squared() < 1e-16f) {
+				continue; // degenerate: no frame
+			}
+			for (int j = 0; j < 3; j++) {
+				vtris[r.idx[t + j]].push_back(t);
+			}
+		}
+		const float cell = MAX(box.get_longest_axis_size() / 64.0f, 1e-4f);
+		auto cell_of = [&](const Vector3 &p) { return Vector3i(int(Math::floor((p.x - box.position.x) / cell)), int(Math::floor((p.y - box.position.y) / cell)), int(Math::floor((p.z - box.position.z) / cell))); };
+		auto key = [](const Vector3i &c) { return (int64_t(c.x + 1048576) << 42) | (int64_t(c.y + 1048576) << 21) | int64_t(c.z + 1048576); };
+		std::unordered_map<int64_t, std::vector<int>> grid;
+		for (int i = 0; i < nv; i++) {
+			if (!vtris[i].empty()) {
+				grid[key(cell_of(wv[i]))].push_back(i);
+			}
+		}
+		r.tri.assign(strands, -1);
+		r.dist = 0.0;
+		for (int s = 0; s < strands; s++) {
+			const Vector3 p = roots[s];
+			const Vector3i c0 = cell_of(p);
+			int nearest = -1;
+			float nd = 1e30f;
+			for (int ring = 0; ring <= 64; ring++) {
+				for (int x = -ring; x <= ring; x++) {
+					for (int y = -ring; y <= ring; y++) {
+						for (int z = -ring; z <= ring; z++) {
+							if (MAX(Math::abs(x), MAX(Math::abs(y), Math::abs(z))) != ring) {
+								continue;
+							}
+							auto it = grid.find(key(c0 + Vector3i(x, y, z)));
+							if (it == grid.end()) {
+								continue;
+							}
+							for (int v : it->second) {
+								const float d = wv[v].distance_squared_to(p);
+								if (d < nd) {
+									nd = d;
+									nearest = v;
+								}
+							}
+						}
+					}
+				}
+				if (nearest >= 0 && Math::sqrt(nd) <= float(ring) * cell) {
+					break;
+				}
+			}
+			if (nearest < 0) {
+				r.dist = 1e30;
+				break;
+			}
+			float td = 1e30f;
+			for (int t : vtris[nearest]) {
+				const float d = closest_on_triangle(p, wv[r.idx[t]], wv[r.idx[t + 1]], wv[r.idx[t + 2]]).distance_squared_to(p);
+				if (d < td) {
+					td = d;
+					r.tri[s] = t;
+				}
+			}
+			r.dist += Math::sqrt(td);
+		}
+		if (r.dist < best.dist) {
+			best = r;
+			best_surface = si;
+		}
+	}
+	if (best_surface < 0) {
+		return false;
+	}
+
+	std::shared_ptr<ScalpBinding> b = std::make_shared<ScalpBinding>();
+	static uint64_t binding_serial = 0;
+	b->version = ++binding_serial;
+	b->surface = best_surface;
+	b->rest_positions.resize(best.verts.size() * 3);
+	for (int64_t i = 0; i < best.verts.size(); i++) {
+		b->rest_positions.set(i * 3, best.verts[i].x);
+		b->rest_positions.set(i * 3 + 1, best.verts[i].y);
+		b->rest_positions.set(i * 3 + 2, best.verts[i].z);
+	}
+	b->strand_tris.resize(int64_t(strands) * 3);
+	b->local.resize(pts.size() * 4);
+	float *lp = b->local.ptrw();
+	for (int s = 0; s < strands; s++) {
+		const int t = best.tri[s];
+		int vi[3];
+		for (int j = 0; j < 3; j++) {
+			vi[j] = best.idx[t + j];
+			b->strand_tris.set(s * 3 + j, vi[j]);
+		}
+		const Transform3D inv = triangle_frame(mx.xform(best.verts[vi[0]]), mx.xform(best.verts[vi[1]]), mx.xform(best.verts[vi[2]])).affine_inverse();
+		const int a = offs[s], e = offs[s + 1];
+		for (int i = a; i < e; i++) {
+			const Vector3 q = inv.xform(hx.xform(pts[i]));
+			const float t01 = float(i - a) / float(e - 1 - a);
+			lp[i * 4 + 0] = q.x;
+			lp[i * 4 + 1] = q.y;
+			lp[i * 4 + 2] = q.z;
+			lp[i * 4 + 3] = widths.is_empty() ? Math::lerp(data->get_root_width(), data->get_tip_width(), t01) : widths[i];
+		}
+	}
+	// Dominant bone of the root triangles (skin bind index), for the hair's bounds.
+	follow_bind = -1;
+	if (mi->get_skin().is_valid()) {
+		const PackedInt32Array bones = best.arrays[Mesh::ARRAY_BONES];
+		const PackedFloat32Array weights = best.arrays[Mesh::ARRAY_WEIGHTS];
+		const int64_t per = best.verts.size() > 0 ? bones.size() / best.verts.size() : 0;
+		if (per > 0 && weights.size() == bones.size()) {
+			std::unordered_map<int, float> sum;
+			for (int s = 0; s < strands; s++) {
+				for (int j = 0; j < 3; j++) {
+					const int v = b->strand_tris[s * 3 + j];
+					for (int64_t k = 0; k < per; k++) {
+						sum[bones[v * per + k]] += weights[v * per + k];
+					}
+				}
+			}
+			float bw = 0.0f;
+			for (const auto &kv : sum) {
+				if (kv.second > bw) {
+					bw = kv.second;
+					follow_bind = kv.first;
+				}
+			}
+		}
+	}
+	_follow_xform(mi, bind_follow);
+	bind_hair_xform = hx;
+	scalp_binding = b;
+	return true;
 }
 
 void GoghotHair::_free_shadow() {
@@ -1345,6 +1665,10 @@ void GoghotHair::_bind_methods() {
 	HAIR_PROP(Variant::FLOAT, ambient_occlusion, PROPERTY_HINT_RANGE, "0,1,0.01")
 	HAIR_PROP(Variant::INT, children_per_strand, PROPERTY_HINT_RANGE, "0,16,1")
 	HAIR_PROP(Variant::BOOL, cast_shadow, PROPERTY_HINT_NONE, "")
+	ClassDB::bind_method(D_METHOD("set_scalp", "value"), &GoghotHair::set_scalp);
+	ClassDB::bind_method(D_METHOD("get_scalp"), &GoghotHair::get_scalp);
+	ADD_PROPERTY(PropertyInfo(Variant::NODE_PATH, "scalp", PROPERTY_HINT_NODE_PATH_VALID_TYPES, "MeshInstance3D"), "set_scalp", "get_scalp");
+	ClassDB::bind_method(D_METHOD("bind_to_scalp"), &GoghotHair::bind_to_scalp);
 	ADD_GROUP("Distance LOD", "lod_");
 	HAIR_PROP(Variant::BOOL, lod_enabled, PROPERTY_HINT_NONE, "")
 	HAIR_PROP(Variant::FLOAT, lod_target_width, PROPERTY_HINT_RANGE, "0.05,4,0.01,suffix:px")

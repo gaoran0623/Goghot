@@ -11,6 +11,8 @@ layout(set = 0, binding = 1, std430) restrict readonly buffer LocalPoints { vec4
 layout(set = 0, binding = 2, std430) restrict readonly buffer PointInfo { uint pinfo[]; };
 layout(set = 0, binding = 3, std430) restrict writeonly buffer WorldPoints { vec4 world_pts[]; }; // xyz, w: width (m)
 layout(set = 0, binding = 4, std430) restrict buffer Density { uint density[]; };
+layout(set = 0, binding = 5, std430) restrict readonly buffer StrandOf { uint strand_of[]; }; // HAIR_SCALP: guide strand of each point
+layout(set = 0, binding = 6, std430) restrict readonly buffer StrandFrames { mat4 strand_frames[]; }; // HAIR_SCALP: root triangle frame -> world
 
 void main() {
 	HairParams h = hairs[pc.hair];
@@ -19,7 +21,9 @@ void main() {
 		return;
 	}
 	vec4 lp = local_pts[i];
-	vec3 p = (h.xform * vec4(lp.xyz, 1.0)).xyz;
+	// Scalp bound: local positions are in the root triangle's frame.
+	bool bound = (h.info.w & HAIR_SCALP) != 0u;
+	vec3 p = ((bound ? strand_frames[strand_of[i]] : h.xform) * vec4(lp.xyz, 1.0)).xyz;
 	float scale = length(h.xform[0].xyz);
 	float width = lp.w * scale * h.shape.w;
 	world_pts[i] = vec4(p, width);
@@ -29,7 +33,7 @@ void main() {
 	if ((info & PINFO_LAST) != 0u) {
 		return;
 	}
-	vec3 q = (h.xform * vec4(local_pts[i + 1].xyz, 1.0)).xyz;
+	vec3 q = ((bound ? strand_frames[strand_of[i]] : h.xform) * vec4(local_pts[i + 1].xyz, 1.0)).xyz;
 	float vs = h.vox_origin.w;
 	float amount = width * h.lod.y * lod_fade(info, h) * length(q - p) / (vs * vs);
 	ivec3 v = voxel_of(0.5 * (p + q), h);
