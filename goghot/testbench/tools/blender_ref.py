@@ -263,6 +263,14 @@ for o in spec["objects"]:
         s = o["size"]
         ob.scale = (s[0], s[2], s[1])
         ob.rotation_euler = (0.0, 0.0, math.radians(o.get("rot_y", 0.0)))
+    elif o["type"] == "sphere":
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32, radius=o["size"] * 0.5, location=v3(o["center"]))
+        ob = bpy.context.active_object
+        bpy.ops.object.shade_smooth()
+    elif o["type"] == "cylinder":
+        bpy.ops.mesh.primitive_cylinder_add(vertices=64, radius=o["size"][0] * 0.5, depth=o["size"][1], location=v3(o["center"]))
+        ob = bpy.context.active_object
+        bpy.ops.object.shade_smooth()
     elif o["type"] == "skinned":
         m = spec["skinned_meshes"][o["mesh"]]
         me = bpy.data.meshes.new("skinned")

@@ -1,5 +1,5 @@
-// Per-pixel resolve: interpolate the 2x2 surrounding uniform probes (+ the adaptive probe of the
-// pixel sub-tile), weighted by bilinear position, plane distance and normal similarity. Falls back
+// Per-pixel resolve: interpolate the 2x2 surrounding uniform probes (+ the adaptive probes of the
+// 2x2 surrounding sub-tiles), weighted by bilinear position, plane distance and normal similarity. Falls back
 // to a wider, plane-only search so every non-sky pixel gets a value when any nearby probe is valid.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 1) uniform sampler2D depth_tex;
@@ -52,10 +52,21 @@ void main() {
 			accumulate(uint(tt.x + tt.y * fr.probe_grid.x), p, n, max(wb, 1e-3), true, sum);
 		}
 	}
-	ivec2 st = min(pix / max(fr.spacing / 2, 1), fr.adaptive_grid - 1);
-	int ai = adaptive_map[st.x + st.y * fr.adaptive_grid.x];
-	if (ai >= 0) {
-		accumulate(uint(ai), p, n, 1.0, true, sum);
+	// Adaptive probes of the 2x2 nearest sub-tiles, bilinear like the uniform ones (one sub-tile at full
+	// weight showed its square, and the squares crawled as the probes' jittered samples moved).
+	int half_spacing = max(fr.spacing / 2, 1);
+	vec2 fa = (vec2(pix) + 0.5) / float(half_spacing) - 0.5;
+	ivec2 abase = ivec2(floor(fa));
+	vec2 fa2 = fa - vec2(abase);
+	for (int y = 0; y <= 1; y++) {
+		for (int x = 0; x <= 1; x++) {
+			ivec2 st = clamp(abase + ivec2(x, y), ivec2(0), fr.adaptive_grid - 1);
+			int ai = adaptive_map[st.x + st.y * fr.adaptive_grid.x];
+			if (ai >= 0) {
+				float wb = (x == 0 ? 1.0 - fa2.x : fa2.x) * (y == 0 ? 1.0 - fa2.y : fa2.y);
+				accumulate(uint(ai), p, n, max(wb, 1e-3), true, sum);
+			}
+		}
 	}
 	if (sum.w < 1e-3) { // nothing similar nearby: 3x3 tiles, plane only
 		sum = vec4(0.0);

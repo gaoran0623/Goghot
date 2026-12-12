@@ -185,6 +185,17 @@ func _build(root: Node3D) -> void:
 				var bm := BoxMesh.new()
 				bm.size = _v3(o.size)
 				mi.mesh = bm
+			"sphere": # size = diameter
+				var sm := SphereMesh.new()
+				sm.radius = float(o.size) * 0.5
+				sm.height = float(o.size)
+				mi.mesh = sm
+			"cylinder": # size = [diameter, height]
+				var cm := CylinderMesh.new()
+				cm.top_radius = float(o.size[0]) * 0.5
+				cm.bottom_radius = cm.top_radius
+				cm.height = float(o.size[1])
+				mi.mesh = cm
 			"skinned":
 				_build_skinned(mi, o)
 			"quad":
