@@ -101,6 +101,60 @@ std::shared_ptr<const GIMeshCPU> GoghotGIScene::_get_mesh(const Ref<Resource> &p
 		surf.vertex_base = uint32_t(m->positions.size() / 3);
 		surf.vertex_count = uint32_t(pos.size());
 		surf.index_base = uint32_t(m->indices.size());
+		// Surfaces with a cluster LOD DAG (MeshClusterLOD) that nothing deforms: trace the DAG cut whose error
+		// stays within FALLBACK_ERROR of the mesh size, with only the vertices it uses (the full vertex array of
+		// a scanned mesh is most of its memory). Deformed meshes keep the full vertex array: their BLAS reads
+		// the engine's skinned vertex buffer with these indices.
+		const bool deformable = !PackedInt32Array(arrays[Mesh::ARRAY_BONES]).is_empty() || RenderingServer::get_singleton()->mesh_get_blend_shape_count(mesh->get_rid()) > 0;
+		if (!idx.is_empty() && fallback_error > 0.0f && !deformable) {
+			const Dictionary sd = RenderingServer::get_singleton()->mesh_get_surface(mesh->get_rid(), s);
+			const Array cluster_lod = sd.get("cluster_lod", Array());
+			if (cluster_lod.size() == 3) {
+				const PackedInt32Array c_indices = cluster_lod[0];
+				const PackedInt32Array c_info = cluster_lod[1];
+				const PackedFloat32Array c_bounds = cluster_lod[2];
+				const float max_error = fallback_error * MAX(mesh->get_aabb().get_longest_axis_size(), 1e-4f);
+				const int64_t count = MIN(c_info.size() / 4, c_bounds.size() / 16);
+				std::vector<int32_t> remap(pos.size(), -1);
+				std::vector<uint32_t> cut;
+				bool valid = count > 0;
+				for (int64_t c = 0; c < count && valid; c++) {
+					if (c_bounds[c * 16 + 4] <= max_error && c_bounds[c * 16 + 9] > max_error) {
+						const int64_t from = c_info[c * 4 + 0];
+						const int64_t n = c_info[c * 4 + 1];
+						valid = from >= 0 && from + n <= c_indices.size();
+						for (int64_t k = 0; k < n && valid; k++) {
+							const int32_t v = c_indices[from + k];
+							valid = v >= 0 && v < pos.size();
+							if (valid) {
+								if (remap[v] < 0) {
+									remap[v] = int32_t(m->positions.size() / 3) - int32_t(surf.vertex_base);
+									m->positions.insert(m->positions.end(), { pos[v].x, pos[v].y, pos[v].z });
+									const Vector3 nv = v < nrm.size() ? nrm[v] : Vector3(0, 1, 0);
+									m->normals.insert(m->normals.end(), { nv.x, nv.y, nv.z, 0.0f });
+									const Vector2 t = v < uv.size() ? uv[v] : Vector2();
+									m->uvs.insert(m->uvs.end(), { t.x, t.y });
+								}
+								cut.push_back(uint32_t(remap[v]));
+							}
+						}
+					}
+				}
+				if (valid && cut.size() >= 3) {
+					surf.vertex_count = uint32_t(m->positions.size() / 3) - surf.vertex_base;
+					for (size_t i = 0; i + 2 < cut.size(); i += 3) {
+						m->indices.insert(m->indices.end(), { cut[i], cut[i + 1], cut[i + 2] });
+					}
+					surf.index_count = uint32_t(m->indices.size()) - surf.index_base;
+					m->surfaces.push_back(surf);
+					continue;
+				}
+				// Not usable: undo and trace as below.
+				m->positions.resize(size_t(surf.vertex_base) * 3);
+				m->normals.resize(size_t(surf.vertex_base) * 4);
+				m->uvs.resize(size_t(surf.vertex_base) * 2);
+			}
+		}
 		for (int i = 0; i < pos.size(); i++) {
 			m->positions.insert(m->positions.end(), { pos[i].x, pos[i].y, pos[i].z });
 			Vector3 n = i < nrm.size() ? nrm[i] : Vector3(0, 1, 0);
