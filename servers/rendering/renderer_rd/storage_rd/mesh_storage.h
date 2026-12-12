@@ -184,6 +184,7 @@ private:
 		uint32_t surface_count = 0;
 
 		bool has_bone_weights = false;
+		bool cluster_stream_disabled = false; // Drawn by a MultiMesh or particles: those draw whole surfaces.
 
 		AABB aabb;
 		AABB custom_aabb;
@@ -569,6 +570,8 @@ public:
 	// Once per frame, before cuts are made: reads requests, installs and evicts pages.
 	void cluster_lod_streams_update();
 	void cluster_lod_stream_readback(const Vector<uint8_t> &p_data, uint64_t p_id);
+	// The mesh is drawn without clusters (MultiMesh, particles): its streamed surfaces become resident.
+	void mesh_cluster_lod_disable_streaming(RID p_mesh);
 
 	_FORCE_INLINE_ uint32_t mesh_surface_get_vertices_drawn_count(void *p_surface) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);

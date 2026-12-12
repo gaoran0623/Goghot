@@ -31,6 +31,7 @@
 #include "mesh_storage.h"
 
 #include "core/config/project_settings.h"
+#include "core/os/os.h"
 
 #include "core/templates/sort_array.h"
 
@@ -832,7 +833,9 @@ void MeshStorage::_mesh_surface_set_cluster_lod(Mesh *mesh, int p_surface, const
 		}
 
 		// Large static surfaces stream their clusters by pages; their data is kept in RAM.
-		const bool stream = GLOBAL_GET("rendering/mesh_lod/cluster_lod/streaming") && RD::get_singleton()->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT) && mesh->blend_shape_count == 0 && s.skin_buffer.is_null() && !(s.format & RSE::ARRAY_FORMAT_BONES) && s.vertex_buffer.is_valid() &&
+		// Only Forward+ draws clusters; MultiMesh and particles draw the surface itself.
+		const bool stream = GLOBAL_GET("rendering/mesh_lod/cluster_lod/streaming") && OS::get_singleton()->get_current_rendering_method() == "forward_plus" && !mesh->cluster_stream_disabled &&
+				RD::get_singleton()->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT) && mesh->blend_shape_count == 0 && s.skin_buffer.is_null() && !(s.format & RSE::ARRAY_FORMAT_BONES) && s.vertex_buffer.is_valid() &&
 				uint64_t(s.vertex_buffer_size) + s.attribute_buffer_size + uint64_t(p_indices.size()) * sizeof(int32_t) >= CLUSTER_STREAM_MIN_BYTES;
 		RenderingServerTypes::SurfaceData stream_data;
 		if (stream) {
@@ -1936,6 +1939,9 @@ void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
 		return;
 	}
 	multimesh->mesh = p_mesh;
+	if (p_mesh.is_valid()) {
+		mesh_cluster_lod_disable_streaming(p_mesh); // Before the indirect commands take its index counts.
+	}
 
 	if (multimesh->indirect) {
 		ERR_FAIL_COND(p_mesh.is_null());

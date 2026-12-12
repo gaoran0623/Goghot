@@ -32,6 +32,7 @@
 
 #include "servers/rendering/renderer_rd/effects/sort_effects.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -542,6 +543,9 @@ void ParticlesStorage::particles_set_draw_pass_mesh(RID p_particles, int p_pass,
 	ERR_FAIL_NULL(particles);
 	ERR_FAIL_INDEX(p_pass, particles->draw_passes.size());
 	particles->draw_passes.write[p_pass] = p_mesh;
+	if (p_mesh.is_valid()) {
+		MeshStorage::get_singleton()->mesh_cluster_lod_disable_streaming(p_mesh); // Particles draw whole surfaces.
+	}
 }
 
 void ParticlesStorage::particles_restart(RID p_particles) {

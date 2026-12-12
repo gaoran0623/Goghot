@@ -698,6 +698,22 @@ void MeshStorage::cluster_lod_stream_readback(const Vector<uint8_t> &p_data, uin
 	_cluster_stream_readback(p_data, p_id);
 }
 
+void MeshStorage::mesh_cluster_lod_disable_streaming(RID p_mesh) {
+	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+	if (!mesh || mesh->cluster_stream_disabled) {
+		return;
+	}
+	mesh->cluster_stream_disabled = true;
+	for (uint32_t i = 0; i < mesh->surface_count; i++) {
+		Mesh::Surface &s = *mesh->surfaces[i];
+		if (s.cluster_lod && s.cluster_lod->stream) {
+			// Set again from the data in RAM: the surface gets its own buffers back, the clusters stay.
+			const RenderingServerTypes::SurfaceData original = s.cluster_lod->stream->original;
+			_mesh_surface_set_cluster_lod(mesh, i, original.cluster_indices, original.cluster_info, original.cluster_bounds, &original);
+		}
+	}
+}
+
 uint64_t MeshStorage::mesh_surface_cluster_lod_stream_touch(void *p_surface) {
 	Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 	if (!s->cluster_lod || !s->cluster_lod->stream) {
