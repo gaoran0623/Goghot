@@ -1965,6 +1965,16 @@ static RenderingServerTypes::SurfaceData _dict_to_surf(const Dictionary &p_dicti
 		sd.uv_scale = p_dictionary["uv_scale"];
 	}
 
+	if (p_dictionary.has("cluster_lod")) {
+		// As ArrayMesh stores it: cluster indices, info, bounds (see MeshClusterLOD).
+		Array cluster_lod = p_dictionary["cluster_lod"];
+		if (cluster_lod.size() == 3) {
+			sd.cluster_indices = PackedInt32Array(cluster_lod[0]);
+			sd.cluster_info = PackedInt32Array(cluster_lod[1]);
+			sd.cluster_bounds = PackedFloat32Array(cluster_lod[2]);
+		}
+	}
+
 	if (p_dictionary.has("lods")) {
 		Array lods = p_dictionary["lods"];
 		for (int i = 0; i < lods.size(); i++) {
@@ -2036,6 +2046,14 @@ Dictionary RenderingServer::_mesh_get_surface(RID p_mesh, int p_idx) {
 			lods.push_back(ld);
 		}
 		d["lods"] = lods;
+	}
+
+	if (sd.cluster_info.size()) {
+		Array cluster_lod;
+		cluster_lod.push_back(PackedInt32Array(sd.cluster_indices));
+		cluster_lod.push_back(PackedInt32Array(sd.cluster_info));
+		cluster_lod.push_back(PackedFloat32Array(sd.cluster_bounds));
+		d["cluster_lod"] = cluster_lod;
 	}
 
 	if (sd.bone_aabbs.size()) {
