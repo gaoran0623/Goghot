@@ -1,6 +1,6 @@
 # 虚拟几何：cluster 按页流式加载（设计）
 
-2026-12-12。状态：S1 已实现（引擎补丁 22），S2 未做。参考 ericflo/webgpu-virtual-mesh（Apache 2.0，只参考思路，自己实现）和 UE5 Nanite。
+2026-12-12。状态：S1、S2 已实现（引擎补丁 22、23）。参考 ericflo/webgpu-virtual-mesh（Apache 2.0，只参考思路，自己实现）和 UE5 Nanite。
 
 ## 1. 现状与要解决什么
 
@@ -47,9 +47,12 @@ cluster LOD 表面（引擎补丁 16–20）现在整块常驻显存：
 - `mesh_get_surface` 返回内存里的原数据（存盘、GI 读网格不受影响）。
 - 导入时所有表面都生成了 cluster LOD 的网格不再挂单独的阴影网格（全精度位置 + 索引，不流式；深度/阴影 pass 本来就画 cluster）。
 
-## 4. S2（未做）
+## 4. S2：磁盘按页读取（引擎补丁 23）
 
-资源文件按页存储、记录每页偏移，按需从磁盘异步读，内存里不再放整块数据。需要改 ArrayMesh 存盘格式、资源加载器和异步 IO。
+- 页文件（`servers/rendering/cluster_lod_pages.h`，`ClusterLODPages`）：80 字节头 + 页表 + 依赖 + 每 cluster（页、源页、页内首索引）+ 各页数据（位置、法线切线、属性、页内 u16 索引）+ 页顶点到原顶点的映射 + Godot LOD。分页逻辑从渲染器挪到这里，内存里的表面（运行时 `mesh_surface_set_cluster_lod`）用同一份格式、放在内存。
+- 导入：场景导入勾了 `cluster_lod/enabled`，≥4 MB 可流的表面写 `res://.godot/imported/cluster_pages/<内容 md5>.clpages`；ArrayMesh 这个表面存盘时只存格式、包围盒、cluster info/bounds 和对页文件的外部资源引用（`ClusterLODPageFile`，加载时不读数据），`.scn` 小一个数量级。导出插件把场景引用的页文件一起打包（PCK 里照样按页读）。
+- 加载：`SurfaceData.cluster_pages_path` 非空时，能流的渲染器（Forward+、开了流式、设备支持补丁 18）只同步读常驻页，其余页在用到时由一个 IO 线程读（每帧最多 64 个请求、内存里最多缓存 256 页），读到的页下一帧装入；读不到前继续画更粗的级。
+- 要整块数据的地方从页文件重建：Mobile/Compatibility/dummy 渲染器、`mesh_get_surface`（编辑器、碰撞、GI 光追 fallback、存盘）、被 MultiMesh/粒子用到改回整块常驻。
 
 ## 5. 已知限制
 - 蒙皮、混合形状、<4 MB 的表面：不流。

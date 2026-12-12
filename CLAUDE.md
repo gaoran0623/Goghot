@@ -36,7 +36,8 @@
   19. cluster LOD 表面延迟光照：只用标准光照模型的不透明 cluster LOD 表面在深度预 pass 后用材质自己的 shader 写 G-buffer（`MODE_VB_GBUFFER`），分类 pass 把实例号写进材质深度，不透明 pass 后每实例一个全屏三角形（EQUAL 深度测试 + 屏幕包围矩形裁剪）跑材质颜色 pass 的 `MODE_VB_LIGHTING` 变体做光照；项目设置 `rendering/mesh_lod/cluster_lod/deferred_lighting`（默认开）；MSAA、多视图、VoxelGI、单独运动矢量 pass、调试绘制、反射探针走原路径（虚拟几何步骤 3 第 1 轮；2026-12-05）
   20. cluster LOD 可见性缓冲：项目设置 `rendering/mesh_lod/cluster_lod/visibility_buffer`（默认关）；开了以后，延迟光照表面只光栅深度 + 实例/三角形 ID（RG32UI；cluster 绘制的 first_instance 带三角形基址），法线粗糙度缓冲写插值顶点法线 + 上一帧重投影的粗糙度，光照 pass 按 2×2 块内的不同三角形从存储缓冲取顶点、跑材质 vertex()/fragment()，光照只做一次；cluster LOD 表面的顶点/属性/索引缓冲带存储用途 + 顶点格式 UBO；顶点代码用到仅顶点阶段的全局量、自定义属性、discard、非局部顶点空间的材质走原路径（虚拟几何步骤 3 第 2 轮；2026-12-05）
   21. 渲染图：缓冲从一种读用途换到另一种读用途时，屏障源访问不带读位（原来带顶点属性读等位而源阶段没有对应阶段，Vulkan 验证报错；上游问题，2026-12-05）
-  22. cluster LOD 按页流式加载（`mesh_storage_cluster_stream.cpp`、`cluster_lod_cut.glsl`、Forward+）：≥4 MB 的静态 cluster LOD 表面加载时把 DAG 组打包成页（每页自带顶点，≤3072 顶点 / 4096 三角形），表面的顶点/属性/cluster 索引缓冲换成页池；根和最粗约 1/64 常驻；选切面时 cluster 所在页未驻留就跳过、更细的组未驻留就继续画自己并请求那一页；请求异步读回，从粗到细装入（每帧上限），池在全局预算内倍增，满了淘汰最久没用且无已驻留子页的页；约 10 秒没画的表面收回到常驻页；表面的 Godot LOD 换成常驻页内的切面（最细一级 + 误差逐级加倍的更粗级），远处实例直接画它、不跑切面 compute；实例的切面缓冲用到时才建、约 2 秒没用就释放；数据留在内存，`mesh_get_surface` 返回原数据；只在 Forward+ 流；被 MultiMesh / 粒子用到的网格改回整块常驻（它们不画 cluster）；项目设置 `rendering/mesh_lod/cluster_lod/streaming`（默认开）、`streaming_budget_mb`（默认 1024）（虚拟几何流式 S1；2026-12-12）
+  22. cluster LOD 按页流式加载（`mesh_storage_cluster_stream.cpp`、`cluster_lod_cut.glsl`、Forward+）：≥4 MB 的静态 cluster LOD 表面加载时把 DAG 组打包成页（每页自带顶点，≤3072 顶点 / 4096 三角形），表面的顶点/属性/cluster 索引缓冲换成页池；根和最粗约 1/64 常驻；选切面时 cluster 所在页未驻留就跳过、更细的组未驻留就继续画自己并请求那一页；请求异步读回，从粗到细装入（每帧上限），池在全局预算内倍增，满了淘汰最久没用且无已驻留子页的页；约 10 秒没画的表面收回到常驻页；表面的 Godot LOD 换成常驻页内的切面（最细一级 + 误差逐级加倍的更粗级），远处实例直接画它、不跑切面 compute；实例的切面缓冲用到时才建、约 2 秒没用就释放；运行时设置的表面按页留在内存（导入的表面在磁盘，见补丁 23），`mesh_get_surface` 按页重建原数据；只在 Forward+ 流；被 MultiMesh / 粒子用到的网格改回整块常驻（它们不画 cluster）；项目设置 `rendering/mesh_lod/cluster_lod/streaming`（默认开）、`streaming_budget_mb`（默认 1024）（虚拟几何流式 S1；2026-12-12）
+  23. cluster LOD 磁盘按页读取（`servers/rendering/cluster_lod_pages.*`、`modules/cluster_lod`、ArrayMesh、各渲染器 mesh storage）：导入时 ≥4 MB 可流的 cluster LOD 表面写页文件 `.godot/imported/cluster_pages/<md5>.clpages`，ArrayMesh 只存元数据 + 对页文件的外部资源引用（`ClusterLODPageFile`），导出插件一并打包；Forward+ 流式时只同步读常驻页，其余页由 IO 线程按需读，内存里不留整块数据；Mobile/Compatibility、`mesh_get_surface`、MultiMesh/粒子用到时从页文件重建整块数据（虚拟几何流式 S2；2026-12-12）
 - **主体全部放在 GDExtension**（仓库根目录 `goghot/`）：探针、追踪、缓存、降噪、曝光。
 - 编辑器工具是 GDScript 插件 `goghot/plugin/`（装到项目的 `addons/goghot/`，和 GDExtension 同目录）：检查器里"Bake Impostor"按钮一键烘焙八面体 impostor（远景植被 LOD，不属于 GI；2026-11-28 用户要求）；模型导入面板勾 goghot/impostor 即导入时自动烘焙（模型旁的 `<模型>_impostor/` 文件夹是开关，编辑器启动时补导入）；卡片为轮廓条带（2026-11-29）
 - commit 前缀：引擎补丁用 `[engine]`，扩展用 `[goghot]`，二者不混在同一个 commit。
@@ -91,7 +92,7 @@
      - 第 1 轮（已完成，引擎补丁 19）：G-buffer 延迟光照，光照每像素只做一次（材质仍按 2×2 块重复）。小三角形多、灯光/特效多时近处约快 10–20%；光照便宜时有约 0.02 ms 固定开销
      - 第 2 轮（已完成，引擎补丁 20，默认关）：真可见性缓冲（只光栅 ID，光照 pass 取顶点、块内按三角形循环跑材质）。画面和 Forward+ 一致；比第 1 轮慢（光照 pass 里每像素取三角形 + 解码，光照 shader 寄存器多、藏不住读取延迟），省 G-buffer 显存。留作软件光栅的基础
    - 步骤 4：GI 光追直接用 DAG 的粗级做 BLAS（已完成：不变形的 cluster LOD 表面取误差 ≤ 网格尺寸 2% 的 DAG 切面，只留用到的顶点；`RenderingServer.mesh_get_surface` 的字典带 `cluster_lod`；4 个扫描模型 GI 显存 350→68 MB，画面不变，2026-12-12）；阴影用更粗的级（方向光阴影按阴影纹素，聚光/点光阴影按到光源的距离换算的纹素，补丁 17；2026-12-12）
-   - 流式加载（设计见 `goghot/docs/geometry_streaming_design.md`）：S1 显存按页加载、数据在内存（引擎补丁 22，2026-12-12）；S2 磁盘按页读取未做
+   - 流式加载（设计见 `goghot/docs/geometry_streaming_design.md`）：S1 显存按页加载（引擎补丁 22）；S2 磁盘按页读取，导入时写页文件，内存里只留常驻页（引擎补丁 23）（2026-12-12）
    - 暂不做：软件光栅（小三角形）
    - 参考：UE5 Nanite（SIGGRAPH 2021 "A Deep Dive into Nanite"）、meshoptimizer 的 clusterlod 示例、ericflo/webgpu-virtual-mesh（WebGPU 实现：cluster DAG、法线锥剔除、HZB、可见性缓冲；许可证未确认，只参考思路）
 
