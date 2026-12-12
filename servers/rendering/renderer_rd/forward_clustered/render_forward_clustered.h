@@ -225,6 +225,7 @@ private:
 		uint32_t cull_flags = 0;
 		Vector3 cull_view;
 		Plane planes[4];
+		uint64_t last_frame = 0; // Last frame the cut was asked for; its buffers are made then and freed when unused.
 	};
 
 	struct ClusterLOD {
@@ -703,9 +704,10 @@ private:
 		GeometryInstanceSurfaceDataCache *surface_caches = nullptr;
 		LocalVector<ClusterLODCut> cluster_cuts; // By surface index.
 		SelfList<GeometryInstanceForwardClustered> dirty_list_element;
+		SelfList<GeometryInstanceForwardClustered> cluster_cut_list_element; // In cluster_cut_instances while a cut has buffers.
 
 		GeometryInstanceForwardClustered() :
-				dirty_list_element(this) {}
+				dirty_list_element(this), cluster_cut_list_element(this) {}
 
 		virtual void _mark_dirty() override;
 
@@ -731,6 +733,10 @@ private:
 	static void _geometry_instance_dependency_deleted(const RID &p_dependency, DependencyTracker *p_tracker);
 
 	SelfList<GeometryInstanceForwardClustered>::List geometry_instance_dirty_list;
+	SelfList<GeometryInstanceForwardClustered>::List cluster_cut_instances;
+	uint64_t cluster_cut_sweep_frame = 0;
+	void _cluster_lod_cut_release(ClusterLODCut &p_cut);
+	void _cluster_lod_cuts_sweep();
 	SelfList<GeometryInstanceSurfaceDataCache>::List geometry_surface_compilation_dirty_list;
 	SelfList<GeometryInstanceSurfaceDataCache>::List geometry_surface_compilation_all_list;
 

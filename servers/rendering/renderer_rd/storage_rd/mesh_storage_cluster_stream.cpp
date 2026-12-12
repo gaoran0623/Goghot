@@ -298,6 +298,45 @@ bool MeshStorage::_cluster_stream_setup(Mesh *p_mesh, Mesh::Surface &s, const Re
 		}
 	}
 	ERR_FAIL_COND_V(fallback.is_empty(), (memdelete(st), false));
+	// Its error, and coarser cuts of the pinned pages at doubling errors: the surface's mesh LODs, so instances
+	// far enough away draw one of them (one draw, no cut to pick), as surfaces that are not streamed do.
+	float fallback_error = 0.0;
+	for (int i = 0; i < cluster_count; i++) {
+		const uint32_t p = cluster_page[i];
+		if (p < pinned && (source_of[i] < 0 || page_of_unit[source_of[i]] >= pinned)) {
+			fallback_error = MAX(fallback_error, bounds[i * 16 + 4]);
+		}
+	}
+	LocalVector<LocalVector<uint32_t>> lod_indices;
+	LocalVector<float> lod_errors;
+	float lod_error = MAX(fallback_error, 1e-6f);
+	uint32_t previous_size = fallback.size();
+	for (int level = 0; level < 16; level++) {
+		lod_error *= 2.0f;
+		LocalVector<uint32_t> cut;
+		bool complete = true;
+		for (int i = 0; i < cluster_count && complete; i++) {
+			if (bounds[i * 16 + 9] > lod_error && bounds[i * 16 + 4] <= lod_error) {
+				const uint32_t p = cluster_page[i];
+				complete = p < pinned;
+				if (complete) {
+					const uint32_t *pi = st->page_indices.ptr() + st->pages[p].index_from + cluster_first[i];
+					for (int j = 0; j < info[i * 4 + 1]; j++) {
+						cut.push_back(p * CS::SLOT_VERTICES + pi[j]);
+					}
+				}
+			}
+		}
+		if (!complete || cut.is_empty()) {
+			break;
+		}
+		if (cut.size() * 4 > previous_size * 3) {
+			continue; // Not much smaller: try a larger error.
+		}
+		previous_size = cut.size();
+		lod_errors.push_back(lod_error);
+		lod_indices.push_back(cut);
+	}
 
 	// Cluster records: first index within the page; per cluster its page and the page of the finer group it replaces.
 	Vector<uint8_t> cluster_pages;
@@ -342,6 +381,19 @@ bool MeshStorage::_cluster_stream_setup(Mesh *p_mesh, Mesh::Surface &s, const Re
 	s.index_buffer = RD::get_singleton()->index_buffer_create(fallback.size(), RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(reinterpret_cast<const uint8_t *>(fallback.ptr()), s.index_buffer_size));
 	s.index_array = RD::get_singleton()->index_array_create(s.index_buffer, 0, s.index_count);
 	s.storage_buffers = true;
+	s.cluster_lod->fallback_error = fallback_error;
+	if (lod_indices.size()) {
+		s.lods = memnew_arr(Mesh::Surface::LOD, lod_indices.size());
+		s.lod_count = lod_indices.size();
+		for (uint32_t i = 0; i < lod_indices.size(); i++) {
+			Mesh::Surface::LOD &lod = s.lods[i];
+			lod.index_count = lod_indices[i].size();
+			lod.index_buffer_size = lod.index_count * sizeof(uint32_t);
+			lod.index_buffer = RD::get_singleton()->index_buffer_create(lod.index_count, RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(reinterpret_cast<const uint8_t *>(lod_indices[i].ptr()), lod.index_buffer_size));
+			lod.index_array = RD::get_singleton()->index_array_create(lod.index_buffer, 0, lod.index_count);
+			lod.edge_length = lod_errors[i];
+		}
+	}
 
 	s.cluster_lod->stream = st;
 	for (uint32_t p = 0; p < pinned; p++) {
@@ -385,6 +437,7 @@ void MeshStorage::_cluster_stream_free(Mesh::Surface &s, bool p_restore) {
 	RD::get_singleton()->free_rid(s.cluster_lod->stream_page_table);
 	RD::get_singleton()->free_rid(s.cluster_lod->stream_requests);
 	s.cluster_lod->stream = nullptr;
+	s.cluster_lod->fallback_error = 0.0;
 
 	if (p_restore) {
 		// Back to the surface's own buffers (as mesh_add_surface makes them).
@@ -395,6 +448,14 @@ void MeshStorage::_cluster_stream_free(Mesh::Surface &s, bool p_restore) {
 			s.attribute_buffer = RID();
 		}
 		RD::get_singleton()->free_rid(s.index_buffer);
+		if (s.lod_count) {
+			for (uint32_t j = 0; j < s.lod_count; j++) {
+				RD::get_singleton()->free_rid(s.lods[j].index_buffer);
+			}
+			memdelete_arr(s.lods);
+			s.lods = nullptr;
+			s.lod_count = 0;
+		}
 		s.version_lock.lock();
 		if (s.versions) {
 			memfree(s.versions);

@@ -1364,6 +1364,12 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 					const float radius = inst->transformed_aabb.size.length() * 0.5f;
 					const float distance = p_render_data->scene_data->main_cam_transform.origin.distance_to(inst->transformed_aabb.get_center());
 					surf->cluster_lod_active = distance <= radius * 4.0f;
+					// Streamed: the surface's own indices hold only the pinned pages, fine enough only from far.
+					const float fallback_error = mesh_storage->mesh_surface_get_cluster_lod(surf->surface)->fallback_error;
+					if (!surf->cluster_lod_active && fallback_error > 0.0f) {
+						const float screen_size = fallback_error * inst->lod_model_scale * inst->lod_bias / MAX(lod_distance * p_render_data->scene_data->lod_distance_multiplier, 0.0001f);
+						surf->cluster_lod_active = screen_size > p_render_data->scene_data->screen_mesh_lod_threshold;
+					}
 				}
 			}
 			if (surf->cluster_lod_active) {
@@ -1505,6 +1511,48 @@ void RenderForwardClustered::_cluster_lod_cut_free(ClusterLODCut &p_cut) {
 	p_cut = ClusterLODCut();
 }
 
+void RenderForwardClustered::_cluster_lod_cut_release(ClusterLODCut &p_cut) {
+	// Frees the buffers, keeps what the cut is of: the next request makes them again.
+	for (ClusterLODPassCut &pass_cut : p_cut.pass_cuts) {
+		_cluster_lod_pass_cut_free(pass_cut);
+	}
+	p_cut.pass_cuts.clear();
+	if (p_cut.draw_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(p_cut.draw_buffer); // Frees the uniform set too.
+		p_cut.draw_buffer = RID();
+		p_cut.uniform_set = RID();
+	}
+	if (p_cut.count_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(p_cut.count_buffer);
+		p_cut.count_buffer = RID();
+	}
+	p_cut.threshold = -1.0;
+}
+
+void RenderForwardClustered::_cluster_lod_cuts_sweep() {
+	// Cut buffers take about 40 bytes per cluster: only instances that drew clusters lately keep them.
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	if (frame == cluster_cut_sweep_frame) {
+		return;
+	}
+	cluster_cut_sweep_frame = frame;
+	SelfList<GeometryInstanceForwardClustered> *e = cluster_cut_instances.first();
+	while (e) {
+		SelfList<GeometryInstanceForwardClustered> *next = e->next();
+		bool in_use = false;
+		for (ClusterLODCut &cut : e->self()->cluster_cuts) {
+			if (cut.draw_buffer.is_valid() && cut.last_frame + 120 < frame) {
+				_cluster_lod_cut_release(cut);
+			}
+			in_use = in_use || cut.draw_buffer.is_valid();
+		}
+		if (!in_use) {
+			cluster_cut_instances.remove(e);
+		}
+		e = next;
+	}
+}
+
 void RenderForwardClustered::_cluster_lod_make_lists(RID p_clusters, uint32_t p_cluster_count, bool p_with_culled, const ClusterLODCut &p_cut, RID &r_draws, RID &r_counts, RID &r_uniform_set) {
 	r_draws = RD::get_singleton()->storage_buffer_create(p_cluster_count * (p_with_culled ? 2 : 1) * 5 * sizeof(uint32_t), Span<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 	const uint32_t zero[2] = { 0, 0 };
@@ -1537,6 +1585,14 @@ void RenderForwardClustered::_cluster_lod_side_planes(const Projection &p_projec
 
 void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardClustered *p_instance, uint32_t p_surface_index, void *p_mesh_surface, const RenderDataRD *p_render_data, bool p_camera_pass) {
 	ClusterLODCut &cut = p_instance->cluster_cuts[p_surface_index];
+	cut.last_frame = RSG::rasterizer->get_frame_number();
+	if (!cut.draw_buffer.is_valid()) {
+		_cluster_lod_make_lists(cut.source, cut.cluster_count, true, cut, cut.draw_buffer, cut.count_buffer, cut.uniform_set);
+		cut.threshold = -1.0;
+		if (!p_instance->cluster_cut_list_element.in_list()) {
+			cluster_cut_instances.add(&p_instance->cluster_cut_list_element);
+		}
+	}
 	// Streamed: cuts made before pages came or went are stale.
 	const uint64_t stream_version = cut.streamed ? RendererRD::MeshStorage::get_singleton()->mesh_surface_cluster_lod_stream_touch(p_mesh_surface) : 0;
 	const Transform3D to_mesh = p_instance->transform.affine_inverse();
@@ -2304,6 +2360,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	// Cluster LOD streaming: pages come and go before this frame's cuts are made.
 	RendererRD::MeshStorage::get_singleton()->cluster_lod_streams_update();
+	_cluster_lod_cuts_sweep();
 
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
@@ -5029,8 +5086,8 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 			ginstance->cluster_cuts.resize(p_surface + 1);
 		}
 		ClusterLODCut &cut = ginstance->cluster_cuts[p_surface];
-		if (cut.source != cluster->cluster_buffer || !RD::get_singleton()->uniform_set_is_valid(cut.uniform_set)) {
-			_cluster_lod_cut_free(cut);
+		if (cut.source != cluster->cluster_buffer || (cut.uniform_set.is_valid() && !RD::get_singleton()->uniform_set_is_valid(cut.uniform_set))) {
+			_cluster_lod_cut_free(cut); // Its buffers are made when the cut is first asked for.
 			cut.source = cluster->cluster_buffer;
 			cut.cluster_count = cluster->cluster_count;
 			cut.parent_errors = cluster->parent_errors;
@@ -5040,7 +5097,6 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 			cut.stream_buffers[1] = cluster->stream_page_table;
 			cut.stream_buffers[2] = cluster->stream_requests;
 			cut.stream_version = 0;
-			_cluster_lod_make_lists(cut.source, cut.cluster_count, true, cut, cut.draw_buffer, cut.count_buffer, cut.uniform_set);
 			cut.threshold = -1.0;
 		}
 		// Culling needs the mesh's own positions and, for back faces, single-sided drawing.

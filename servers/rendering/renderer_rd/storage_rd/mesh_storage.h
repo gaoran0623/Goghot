@@ -146,6 +146,9 @@ private:
 				RID stream_page_table; // Storage: per page its pool slot, or 0xFFFFFFFF.
 				RID stream_requests; // Storage: per page (request priority, used), written by the cut compute.
 				uint64_t stream_version = 1; // Changes whenever pages come or go: cuts made before are stale.
+				// Streamed: error of the surface's own indices (the finest cut of the pinned pages); its mesh LODs
+				// are coarser cuts of them. 0 if not streamed (its own indices are the full surface).
+				float fallback_error = 0.0;
 			};
 			ClusterLOD *cluster_lod = nullptr;
 			bool storage_buffers = false; // Vertex, attribute and index buffers can be read as storage buffers.
