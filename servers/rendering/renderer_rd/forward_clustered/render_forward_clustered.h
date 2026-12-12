@@ -196,6 +196,7 @@ private:
 		float min_distance = 0.0;
 		uint32_t flags = 0;
 		uint32_t test_count = 0;
+		uint64_t stream_version = 0;
 		Plane planes[4];
 	};
 
@@ -214,6 +215,11 @@ private:
 		// Culling of the culled list: the camera of the last render that drew the instance.
 		bool allow_frustum = true; // No material moves vertices, no skinning.
 		bool allow_cone = true; // Also only back faces culled.
+		// Streamed surface: its cluster pages, page table and requests (bound to the cut compute), and the
+		// residency the cuts were made for.
+		bool streamed = false;
+		RID stream_buffers[3];
+		uint64_t stream_version = 0;
 		uint32_t cull_flags = 0;
 		Vector3 cull_view;
 		Plane planes[4];
@@ -226,8 +232,10 @@ private:
 		struct Pending {
 			ClusterLODCut *cut = nullptr;
 			int pass = -1; // Index in pass_cuts, -1: the cut and the camera-culled cut.
+			void *mesh_surface = nullptr;
 		};
 		LocalVector<Pending> pending;
+		RID dummy_buffer; // Bound in place of the streaming buffers.
 		uint32_t shadow_pass_key = 0; // Set while filling a shadow pass that can be culled.
 		float shadow_texel = 0.0; // World size of a texel of that pass (orthographic), 0 if unknown.
 	} cluster_lod;
@@ -250,10 +258,10 @@ private:
 
 	class GeometryInstanceForwardClustered;
 	void _cluster_lod_cut_free(ClusterLODCut &p_cut);
-	void _cluster_lod_request(GeometryInstanceForwardClustered *p_instance, uint32_t p_surface_index, const RenderDataRD *p_render_data, bool p_camera_pass);
+	void _cluster_lod_request(GeometryInstanceForwardClustered *p_instance, uint32_t p_surface_index, void *p_mesh_surface, const RenderDataRD *p_render_data, bool p_camera_pass);
 	void _cluster_lod_flush();
 	void _cluster_lod_pass_cut_free(ClusterLODPassCut &p_pass_cut);
-	void _cluster_lod_make_lists(RID p_clusters, uint32_t p_cluster_count, bool p_with_culled, RID &r_draws, RID &r_counts, RID &r_uniform_set);
+	void _cluster_lod_make_lists(RID p_clusters, uint32_t p_cluster_count, bool p_with_culled, const ClusterLODCut &p_cut, RID &r_draws, RID &r_counts, RID &r_uniform_set);
 	static void _cluster_lod_side_planes(const Projection &p_projection, const Transform3D &p_camera, const Transform3D &p_instance, Plane r_planes[4]);
 
 	struct BestFitNormal {

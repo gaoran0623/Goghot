@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
@@ -73,6 +74,7 @@ private:
 	RID mesh_default_rd_buffers[DEFAULT_RD_BUFFER_MAX];
 
 	struct MeshInstance;
+	struct ClusterStream;
 
 	struct Mesh {
 		struct Surface {
@@ -137,6 +139,13 @@ private:
 				AABB sphere_bounds; // Encloses all cluster spheres: no sphere is nearer to a view than this box.
 				Vector<int32_t> info; // As given, to return the surface (indices are read back from the GPU).
 				Vector<float> bounds;
+				// Streamed (see ClusterStream): the vertex, attribute and cluster index buffers are page pools and
+				// the cut compute reads which pages are resident.
+				ClusterStream *stream = nullptr;
+				RID stream_cluster_pages; // Storage: per cluster (page of its group, page of the finer group it replaces), in the cluster buffer's order.
+				RID stream_page_table; // Storage: per page its pool slot, or 0xFFFFFFFF.
+				RID stream_requests; // Storage: per page (request priority, used), written by the cut compute.
+				uint64_t stream_version = 1; // Changes whenever pages come or go: cuts made before are stale.
 			};
 			ClusterLOD *cluster_lod = nullptr;
 			bool storage_buffers = false; // Vertex, attribute and index buffers can be read as storage buffers.
@@ -194,6 +203,64 @@ private:
 	};
 
 	mutable RID_Owner<Mesh, true> mesh_owner;
+
+	// Cluster LOD streaming: the clusters of a large surface are packed into pages (whole DAG groups each,
+	// with their own vertices), and only the pages the views need are kept in a pool on the GPU. The surface's
+	// data stays in RAM. Pages are installed coarse first (a page only after the coarser pages it refines),
+	// and only pages nothing resident refines are evicted, so every cut stays crack-free.
+	static constexpr uint64_t CLUSTER_STREAM_MIN_BYTES = 4 * 1024 * 1024; // Smaller surfaces stay resident.
+	struct ClusterStream {
+		static constexpr uint32_t SLOT_VERTICES = 3072;
+		static constexpr uint32_t SLOT_INDICES = 12288; // Also in cluster_lod_cut.glsl.
+		static constexpr uint32_t NONE = 0xFFFFFFFF;
+		uint64_t id = 0;
+		RenderingServerTypes::SurfaceData original; // Returned as the surface's data.
+		uint32_t vertex_stride = 0;
+		uint32_t normal_stride = 0;
+		uint32_t attrib_stride = 0;
+		struct Page {
+			uint32_t vertex_from = 0; // In page_vertices.
+			uint32_t vertex_count = 0;
+			uint32_t index_from = 0; // In page_indices (page-local vertex numbers).
+			uint32_t index_count = 0;
+			uint32_t dep_from = 0; // In page_deps: the coarser pages this one refines.
+			uint32_t dep_count = 0;
+			uint32_t slot = NONE;
+			uint32_t resident_dependents = 0;
+			uint64_t last_used = 0;
+		};
+		LocalVector<Page> pages;
+		LocalVector<uint32_t> page_vertices; // Original vertex of each page vertex.
+		LocalVector<uint32_t> page_indices;
+		LocalVector<uint32_t> page_deps;
+		uint32_t pinned_count = 0; // Pages 0..pinned_count-1 stay in slots 0..pinned_count-1.
+		uint32_t slot_count = 0;
+		LocalVector<uint32_t> free_slots;
+		uint64_t pool_bytes = 0;
+		uint64_t last_request_frame = 0;
+		bool dispatched = false; // A cut wrote requests since they were last read.
+		bool readback_pending = false;
+		bool has_readback = false;
+		Vector<uint8_t> readback;
+		bool table_dirty = false;
+	};
+	HashMap<uint64_t, Mesh::Surface *> cluster_streams;
+	uint64_t cluster_stream_next_id = 1;
+	uint64_t cluster_stream_frame = 0;
+	uint64_t cluster_stream_pool_bytes = 0;
+
+	void _mesh_surface_set_cluster_lod(Mesh *p_mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds, const RenderingServerTypes::SurfaceData *p_original);
+	RenderingServerTypes::SurfaceData _mesh_surface_get_data(const Mesh::Surface &s) const;
+	void _cluster_lod_free(Mesh::Surface &s, bool p_restore);
+	void _cluster_lod_update_vertex_format(Mesh::Surface &s);
+	bool _cluster_stream_setup(Mesh *p_mesh, Mesh::Surface &s, const RenderingServerTypes::SurfaceData &p_original, const LocalVector<int> &p_order, Vector<uint8_t> &r_clusters);
+	void _cluster_stream_free(Mesh::Surface &s, bool p_restore);
+	void _cluster_stream_resize(Mesh::Surface &s, uint32_t p_slot_count);
+	void _cluster_stream_upload(Mesh::Surface &s, uint32_t p_page, uint32_t p_slot);
+	uint32_t _cluster_stream_alloc_slot(Mesh::Surface &s, uint64_t p_frame);
+	bool _cluster_stream_install(Mesh::Surface &s, uint32_t p_page, uint64_t p_frame, uint32_t &r_budget);
+	void _cluster_stream_process(Mesh::Surface &s, uint64_t p_frame, uint32_t &r_budget);
+	void _cluster_stream_readback(const Vector<uint8_t> &p_data, uint64_t p_id);
 
 	/* Mesh Instance API */
 
@@ -494,6 +561,14 @@ public:
 		}
 		return reinterpret_cast<Mesh::Surface *>(p_surface)->cluster_lod;
 	}
+
+	// Cluster LOD streaming. A view asking for a cut of the surface: returns the residency version its cut must match.
+	uint64_t mesh_surface_cluster_lod_stream_touch(void *p_surface);
+	// A cut of the surface was computed (its requests are to be read).
+	void mesh_surface_cluster_lod_stream_dispatched(void *p_surface);
+	// Once per frame, before cuts are made: reads requests, installs and evicts pages.
+	void cluster_lod_streams_update();
+	void cluster_lod_stream_readback(const Vector<uint8_t> &p_data, uint64_t p_id);
 
 	_FORCE_INLINE_ uint32_t mesh_surface_get_vertices_drawn_count(void *p_surface) const {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);

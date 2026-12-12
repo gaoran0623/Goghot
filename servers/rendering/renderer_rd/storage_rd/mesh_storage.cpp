@@ -30,6 +30,8 @@
 
 #include "mesh_storage.h"
 
+#include "core/config/project_settings.h"
+
 #include "core/templates/sort_array.h"
 
 #include "servers/rendering/renderer_viewport.h"
@@ -520,7 +522,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	mesh->material_cache.clear();
 
 	if (!p_surface.cluster_info.is_empty()) {
-		mesh_surface_set_cluster_lod(p_mesh, mesh->surface_count - 1, p_surface.cluster_indices, p_surface.cluster_info, p_surface.cluster_bounds);
+		_mesh_surface_set_cluster_lod(mesh, mesh->surface_count - 1, new_surface.cluster_indices, new_surface.cluster_info, new_surface.cluster_bounds, &new_surface);
 	}
 }
 
@@ -555,12 +557,7 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 		RD::get_singleton()->free_rid(s.blend_shape_buffer);
 	}
 
-	if (s.cluster_lod) {
-		RD::get_singleton()->free_rid(s.cluster_lod->index_buffer);
-		RD::get_singleton()->free_rid(s.cluster_lod->cluster_buffer);
-		RD::get_singleton()->free_rid(s.cluster_lod->vertex_format_buffer);
-		memdelete(s.cluster_lod);
-	}
+	_cluster_lod_free(s, false);
 
 	memdelete(p_mesh->surfaces[p_surface]);
 }
@@ -591,6 +588,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
 	ERR_FAIL_COND(mesh->surfaces[p_surface]->vertex_buffer.is_null());
+	ERR_FAIL_COND_MSG(mesh->surfaces[p_surface]->cluster_lod && mesh->surfaces[p_surface]->cluster_lod->stream, "A streamed cluster LOD surface cannot be updated.");
 
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
@@ -604,6 +602,7 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
 	ERR_FAIL_COND(mesh->surfaces[p_surface]->attribute_buffer.is_null());
+	ERR_FAIL_COND_MSG(mesh->surfaces[p_surface]->cluster_lod && mesh->surfaces[p_surface]->cluster_lod->stream, "A streamed cluster LOD surface cannot be updated.");
 
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
@@ -630,6 +629,7 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
 	ERR_FAIL_COND(mesh->surfaces[p_surface]->index_buffer.is_null());
+	ERR_FAIL_COND_MSG(mesh->surfaces[p_surface]->cluster_lod && mesh->surfaces[p_surface]->cluster_lod->stream, "A streamed cluster LOD surface cannot be updated.");
 
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
@@ -687,15 +687,60 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
+	_mesh_surface_set_cluster_lod(mesh, p_surface, p_indices, p_cluster_info, p_cluster_bounds, nullptr);
+}
+
+void MeshStorage::_cluster_lod_free(Mesh::Surface &s, bool p_restore) {
+	if (!s.cluster_lod) {
+		return;
+	}
+	_cluster_stream_free(s, p_restore);
+	RD::get_singleton()->free_rid(s.cluster_lod->index_buffer);
+	RD::get_singleton()->free_rid(s.cluster_lod->cluster_buffer);
+	if (s.cluster_lod->vertex_format_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(s.cluster_lod->vertex_format_buffer);
+	}
+	memdelete(s.cluster_lod);
+	s.cluster_lod = nullptr;
+}
+
+void MeshStorage::_cluster_lod_update_vertex_format(Mesh::Surface &s) {
+	if (!s.storage_buffers) {
+		return;
+	}
+	// Vertex format for storage reads (vb_fetch_inc.glsl): flags, position stride, normal offset and
+	// stride (in the vertex buffer), attribute stride, color / UV / UV2 offsets.
+	uint32_t offsets[RSE::ARRAY_MAX];
+	uint32_t vertex_stride, normal_stride, attrib_stride, skin_stride;
+	RS::get_singleton()->mesh_surface_make_offsets_from_format(s.format, s.vertex_count, s.index_count, offsets, vertex_stride, normal_stride, attrib_stride, skin_stride);
+	uint32_t f[8] = {};
+	f[0] = ((s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) ? 1 : 0) | ((s.format & RSE::ARRAY_FORMAT_NORMAL) ? 2 : 0) | ((s.format & RSE::ARRAY_FORMAT_TANGENT) ? 4 : 0) |
+			((s.format & RSE::ARRAY_FORMAT_COLOR) ? 8 : 0) | ((s.format & RSE::ARRAY_FORMAT_TEX_UV) ? 16 : 0) | ((s.format & RSE::ARRAY_FORMAT_TEX_UV2) ? 32 : 0) |
+			(s.storage_buffers ? 64 : 0);
+	f[1] = vertex_stride;
+	f[2] = vertex_stride * s.vertex_count;
+	f[3] = normal_stride;
+	f[4] = attrib_stride;
+	f[5] = offsets[RSE::ARRAY_COLOR];
+	f[6] = offsets[RSE::ARRAY_TEX_UV];
+	f[7] = offsets[RSE::ARRAY_TEX_UV2];
+	if (s.cluster_lod->vertex_format_buffer.is_valid()) {
+		RD::get_singleton()->buffer_update(s.cluster_lod->vertex_format_buffer, 0, sizeof(f), f);
+	} else {
+		s.cluster_lod->vertex_format_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(f), Span<uint8_t>(reinterpret_cast<const uint8_t *>(f), sizeof(f)));
+	}
+}
+
+void MeshStorage::_mesh_surface_set_cluster_lod(Mesh *mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds, const RenderingServerTypes::SurfaceData *p_original) {
 	Mesh::Surface &s = *mesh->surfaces[p_surface];
 
-	if (s.cluster_lod) {
-		RD::get_singleton()->free_rid(s.cluster_lod->index_buffer);
-		RD::get_singleton()->free_rid(s.cluster_lod->cluster_buffer);
-		RD::get_singleton()->free_rid(s.cluster_lod->vertex_format_buffer);
-		memdelete(s.cluster_lod);
-		s.cluster_lod = nullptr;
+	// A streamed surface keeps its data in RAM only: read it before its buffers are put back.
+	RenderingServerTypes::SurfaceData original;
+	if (!p_original && s.cluster_lod && s.cluster_lod->stream) {
+		original = s.cluster_lod->stream->original;
+		p_original = &original;
 	}
+	_cluster_lod_free(s, true);
 
 	const int cluster_count = p_cluster_info.size() / 4;
 	if (cluster_count > 0) {
@@ -786,34 +831,31 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 			s.storage_buffers = true;
 		}
 
+		// Large static surfaces stream their clusters by pages; their data is kept in RAM.
+		const bool stream = GLOBAL_GET("rendering/mesh_lod/cluster_lod/streaming") && RD::get_singleton()->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT) && mesh->blend_shape_count == 0 && s.skin_buffer.is_null() && !(s.format & RSE::ARRAY_FORMAT_BONES) && s.vertex_buffer.is_valid() &&
+				uint64_t(s.vertex_buffer_size) + s.attribute_buffer_size + uint64_t(p_indices.size()) * sizeof(int32_t) >= CLUSTER_STREAM_MIN_BYTES;
+		RenderingServerTypes::SurfaceData stream_data;
+		if (stream) {
+			stream_data = p_original ? *p_original : _mesh_surface_get_data(s);
+			stream_data.cluster_indices = p_indices;
+			stream_data.cluster_info = p_cluster_info;
+			stream_data.cluster_bounds = p_cluster_bounds;
+		}
+
 		s.cluster_lod = memnew(Mesh::Surface::ClusterLOD);
 		s.cluster_lod->cluster_count = cluster_count;
-		s.cluster_lod->index_buffer = RD::get_singleton()->index_buffer_create(p_indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(reinterpret_cast<const uint8_t *>(p_indices.ptr()), p_indices.size() * sizeof(int32_t)), false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
-		if (s.storage_buffers) {
-			// Vertex format for storage reads (vb_fetch_inc.glsl): flags, position stride, normal offset and
-			// stride (in the vertex buffer), attribute stride, color / UV / UV2 offsets.
-			uint32_t offsets[RSE::ARRAY_MAX];
-			uint32_t vertex_stride, normal_stride, attrib_stride, skin_stride;
-			RS::get_singleton()->mesh_surface_make_offsets_from_format(s.format, s.vertex_count, s.index_count, offsets, vertex_stride, normal_stride, attrib_stride, skin_stride);
-			uint32_t f[8] = {};
-			f[0] = ((s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) ? 1 : 0) | ((s.format & RSE::ARRAY_FORMAT_NORMAL) ? 2 : 0) | ((s.format & RSE::ARRAY_FORMAT_TANGENT) ? 4 : 0) |
-					((s.format & RSE::ARRAY_FORMAT_COLOR) ? 8 : 0) | ((s.format & RSE::ARRAY_FORMAT_TEX_UV) ? 16 : 0) | ((s.format & RSE::ARRAY_FORMAT_TEX_UV2) ? 32 : 0) |
-					(s.storage_buffers ? 64 : 0);
-			f[1] = vertex_stride;
-			f[2] = vertex_stride * s.vertex_count;
-			f[3] = normal_stride;
-			f[4] = attrib_stride;
-			f[5] = offsets[RSE::ARRAY_COLOR];
-			f[6] = offsets[RSE::ARRAY_TEX_UV];
-			f[7] = offsets[RSE::ARRAY_TEX_UV2];
-			s.cluster_lod->vertex_format_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(f), Span<uint8_t>(reinterpret_cast<const uint8_t *>(f), sizeof(f)));
-		}
-		s.cluster_lod->index_array = RD::get_singleton()->index_array_create(s.cluster_lod->index_buffer, 0, p_indices.size());
-		s.cluster_lod->cluster_buffer = RD::get_singleton()->storage_buffer_create(clusters.size(), clusters);
 		s.cluster_lod->parent_errors = parent_errors;
 		s.cluster_lod->sphere_bounds = sphere_bounds;
 		s.cluster_lod->info = p_cluster_info;
 		s.cluster_lod->bounds = p_cluster_bounds;
+
+		const bool streamed = stream && _cluster_stream_setup(mesh, s, stream_data, order, clusters);
+		if (!streamed) {
+			s.cluster_lod->index_buffer = RD::get_singleton()->index_buffer_create(p_indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(reinterpret_cast<const uint8_t *>(p_indices.ptr()), p_indices.size() * sizeof(int32_t)), false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
+			s.cluster_lod->index_array = RD::get_singleton()->index_array_create(s.cluster_lod->index_buffer, 0, p_indices.size());
+		}
+		_cluster_lod_update_vertex_format(s);
+		s.cluster_lod->cluster_buffer = RD::get_singleton()->storage_buffer_create(clusters.size(), clusters);
 	}
 
 	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
@@ -823,8 +865,14 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RenderingServerTypes::SurfaceData());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RenderingServerTypes::SurfaceData());
+	return _mesh_surface_get_data(*mesh->surfaces[p_surface]);
+}
 
-	Mesh::Surface &s = *mesh->surfaces[p_surface];
+RenderingServerTypes::SurfaceData MeshStorage::_mesh_surface_get_data(const Mesh::Surface &s) const {
+
+	if (s.cluster_lod && s.cluster_lod->stream) {
+		return s.cluster_lod->stream->original; // The GPU only has the resident pages.
+	}
 
 	RenderingServerTypes::SurfaceData sd;
 	sd.format = s.format;
