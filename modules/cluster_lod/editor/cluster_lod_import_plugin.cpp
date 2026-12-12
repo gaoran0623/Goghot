@@ -60,6 +60,7 @@ void ClusterLODImportPlugin::post_process(Node *p_scene, const HashMap<StringNam
 		}
 		done.insert(mesh->get_instance_id());
 		bool changed = false;
+		int with_clusters = 0;
 		for (int s = 0; s < mesh->get_surface_count(); s++) {
 			if (mesh->surface_get_primitive_type(s) != Mesh::PRIMITIVE_TRIANGLES || mesh->surface_get_array_index_len(s) / 3 < min_triangles) {
 				continue;
@@ -68,7 +69,13 @@ void ClusterLODImportPlugin::post_process(Node *p_scene, const HashMap<StringNam
 			if (lod.is_valid()) {
 				lod->apply(mesh);
 				changed = true;
+				with_clusters++;
 			}
+		}
+		// Depth and shadow passes draw the clusters, not the separate shadow mesh: with every surface
+		// clustered it would only take memory (a full-detail copy of the positions and indices).
+		if (with_clusters == mesh->get_surface_count() && mesh->get_shadow_mesh().is_valid()) {
+			mesh->set_shadow_mesh(Ref<ArrayMesh>());
 		}
 		// Meshes saved to their own files were written before post-processing.
 		if (changed && mesh->get_path().is_resource_file()) {
