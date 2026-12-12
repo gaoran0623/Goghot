@@ -9,7 +9,8 @@
 // projected(own) <= threshold < projected(parent); neighbours compute the same value for the group
 // they share, so the cut has no cracks. The chosen clusters inside the frustum (and, for camera passes,
 // not facing away) also go to a second, culled draw list.
-// Shadow passes pass a minimum distance: errors below a shadow texel are always fine there.
+// Shadow passes pass a minimum distance (directional) or a scale of the distance to the light (spot / omni):
+// errors below a shadow texel are always fine there.
 // Streamed surfaces: a cluster's page must be resident; where the finer group it would give way to is not,
 // the cluster stays and requests that group's page. first_index is then within the page's pool slot.
 
@@ -84,6 +85,8 @@ layout(push_constant, std430) uniform Params {
 	vec3 cull_view; // Mesh space camera of the culled list.
 	float min_distance; // Distances below count as this: errors under threshold * min_distance are always fine (shadow texel).
 	vec4 planes[4]; // Mesh space side planes of the frustum, normals pointing out.
+	vec3 light_view; // Spot / omni shadow passes: the light, mesh space.
+	float light_scale; // Distances count as at least light_scale * distance to the light (error under a shadow texel), 0: off.
 }
 params;
 
@@ -92,6 +95,7 @@ float projected(vec4 sphere, float error) {
 		return 0.0;
 	}
 	float d = max(distance(params.view, sphere.xyz) - sphere.w, params.min_distance);
+	d = max(d, params.light_scale * (distance(params.light_view, sphere.xyz) - sphere.w));
 	return d > 0.0 ? error / d : 3.0e38;
 }
 

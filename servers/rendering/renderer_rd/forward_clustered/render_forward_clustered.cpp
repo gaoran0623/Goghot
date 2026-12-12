@@ -1555,10 +1555,23 @@ void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardCluster
 		const Vector3 scale = p_instance->transform.basis.get_scale_abs();
 		min_distance = cluster_lod.shadow_texel / MAX(scale.x, MAX(scale.y, scale.z)) / threshold;
 	}
+	// Spot / omni shadows: distances count as at least light_scale * (distance to the light), where the
+	// error is a texel. Both are measured in mesh space, so the scale cancels out (as for the view).
+	Vector3 light_view;
+	float light_scale = 0.0;
+	if (shadow_pass && cluster_lod.shadow_texel_slope > 0.0 && threshold > 0.0) {
+		light_view = to_mesh.xform(p_render_data->scene_data->cam_transform.origin);
+		light_scale = cluster_lod.shadow_texel_slope / threshold;
+	}
 	uint32_t test_count = cut.cluster_count;
 	if (p_instance->mesh_instance.is_null()) {
 		const Vector3 nearest = view.clamp(cut.sphere_bounds.position, cut.sphere_bounds.position + cut.sphere_bounds.size);
-		const float limit = threshold * MAX(view.distance_to(nearest), min_distance);
+		float distance = MAX(view.distance_to(nearest), min_distance);
+		if (light_scale > 0.0) {
+			const Vector3 light_nearest = light_view.clamp(cut.sphere_bounds.position, cut.sphere_bounds.position + cut.sphere_bounds.size);
+			distance = MAX(distance, light_scale * light_view.distance_to(light_nearest));
+		}
+		const float limit = threshold * distance;
 		if (limit > 0.0) {
 			uint32_t lo = 0;
 			uint32_t hi = cut.cluster_count;
@@ -1614,10 +1627,12 @@ void RenderForwardClustered::_cluster_lod_request(GeometryInstanceForwardCluster
 		ClusterLODPassCut &pass_cut = cut.pass_cuts[index];
 		pass_cut.last_frame = frame;
 		const Plane *planes = shadow_planes;
-		if (pass_cut.stream_version == stream_version && pass_cut.view == view && pass_cut.threshold == threshold && pass_cut.min_distance == min_distance && pass_cut.flags == flags && pass_cut.test_count == test_count && planes[0] == pass_cut.planes[0] && planes[1] == pass_cut.planes[1] && planes[2] == pass_cut.planes[2] && planes[3] == pass_cut.planes[3]) {
+		if (pass_cut.stream_version == stream_version && pass_cut.light_view == light_view && pass_cut.light_scale == light_scale && pass_cut.view == view && pass_cut.threshold == threshold && pass_cut.min_distance == min_distance && pass_cut.flags == flags && pass_cut.test_count == test_count && planes[0] == pass_cut.planes[0] && planes[1] == pass_cut.planes[1] && planes[2] == pass_cut.planes[2] && planes[3] == pass_cut.planes[3]) {
 			return;
 		}
 		pass_cut.stream_version = stream_version;
+		pass_cut.light_view = light_view;
+		pass_cut.light_scale = light_scale;
 		pass_cut.view = view;
 		pass_cut.threshold = threshold;
 		pass_cut.min_distance = min_distance;
@@ -1684,6 +1699,8 @@ void RenderForwardClustered::_cluster_lod_flush() {
 		float cull_view[3];
 		float min_distance;
 		float planes[4][4];
+		float light_view[3];
+		float light_scale;
 	};
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
@@ -1712,6 +1729,10 @@ void RenderForwardClustered::_cluster_lod_flush() {
 		pc.cull_view[1] = cut->cull_view.y;
 		pc.cull_view[2] = cut->cull_view.z;
 		pc.min_distance = pass_cut ? pass_cut->min_distance : 0.0f;
+		pc.light_view[0] = pass_cut ? pass_cut->light_view.x : 0.0f;
+		pc.light_view[1] = pass_cut ? pass_cut->light_view.y : 0.0f;
+		pc.light_view[2] = pass_cut ? pass_cut->light_view.z : 0.0f;
+		pc.light_scale = pass_cut ? pass_cut->light_scale : 0.0f;
 		for (int i = 0; i < 4; i++) {
 			pc.planes[i][0] = planes[i].normal.x;
 			pc.planes[i][1] = planes[i].normal.y;
@@ -3547,13 +3568,24 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 		cluster_key = MAX(cluster_key, 1u);
 	}
 	cluster_lod.shadow_pass_key = cluster_key;
-	// Directional shadows: a texel's world size. shortcut: perspective (spot/omni) passes keep the camera's cut; upgrade with a light-distance metric if their cost shows.
-	cluster_lod.shadow_texel = (cluster_key != 0 && p_projection.is_orthogonal()) ? 2.0f / (p_projection.columns[0][0] * p_rect.size.x) : 0.0f;
+	// Directional shadows: a texel's world size. Spot / omni (cube face) shadows: a texel's size per unit of
+	// distance from the light (radial distance, slightly more than the depth off the view axis).
+	cluster_lod.shadow_texel = 0.0;
+	cluster_lod.shadow_texel_slope = 0.0;
+	if (cluster_key != 0) {
+		const float texel = 2.0f / (p_projection.columns[0][0] * p_rect.size.x);
+		if (p_projection.is_orthogonal()) {
+			cluster_lod.shadow_texel = texel;
+		} else {
+			cluster_lod.shadow_texel_slope = texel;
+		}
+	}
 
 	uint32_t render_list_from = render_list[RENDER_LIST_SECONDARY].elements.size();
 	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true);
 	cluster_lod.shadow_pass_key = 0;
 	cluster_lod.shadow_texel = 0.0;
+	cluster_lod.shadow_texel_slope = 0.0;
 	uint32_t render_list_size = render_list[RENDER_LIST_SECONDARY].elements.size() - render_list_from;
 	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
 	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);

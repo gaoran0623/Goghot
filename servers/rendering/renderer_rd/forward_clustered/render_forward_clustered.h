@@ -194,6 +194,8 @@ private:
 		Vector3 view;
 		float threshold = -1.0;
 		float min_distance = 0.0;
+		Vector3 light_view; // Spot / omni: the light in mesh space, and texel size per distance / threshold.
+		float light_scale = 0.0;
 		uint32_t flags = 0;
 		uint32_t test_count = 0;
 		uint64_t stream_version = 0;
@@ -238,6 +240,7 @@ private:
 		RID dummy_buffer; // Bound in place of the streaming buffers.
 		uint32_t shadow_pass_key = 0; // Set while filling a shadow pass that can be culled.
 		float shadow_texel = 0.0; // World size of a texel of that pass (orthographic), 0 if unknown.
+		float shadow_texel_slope = 0.0; // Perspective pass: a texel's size per unit of distance from the light.
 	} cluster_lod;
 
 	// Deferred lighting of cluster LOD surfaces (virtual geometry step 3): a G-buffer pass after the depth
