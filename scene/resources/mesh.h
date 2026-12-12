@@ -320,6 +320,9 @@ private:
 		AABB aabb;
 		Ref<Material> material;
 		bool is_2d = false;
+		// Paged surface (cluster LOD streaming): its data is in this page file; saved as cluster_pages_data.
+		Ref<Resource> cluster_pages;
+		Dictionary cluster_pages_data;
 	};
 	Vector<Surface> surfaces;
 	mutable RID mesh;
@@ -378,6 +381,9 @@ public:
 	PrimitiveType surface_get_primitive_type(int p_idx) const override;
 
 	virtual void surface_set_material(int p_idx, const Ref<Material> &p_material) override;
+	// The surface's data is saved as a page file (cluster LOD streaming, written at import): the mesh is saved
+	// without it and refers to p_pages, a resource whose path is the file. p_data is the surface's data.
+	void surface_set_cluster_pages(int p_idx, const Ref<Resource> &p_pages, const RenderingServerTypes::SurfaceData &p_data);
 	virtual Ref<Material> surface_get_material(int p_idx) const override;
 
 	int surface_find_by_name(const String &p_name) const;

@@ -32,281 +32,64 @@
 
 #include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
-#include "core/templates/hashfuncs.h"
-#include "core/templates/sort_array.h"
 #include "servers/rendering/rendering_server.h"
 
 using namespace RendererRD;
 
 namespace {
 
-struct SphereKey {
-	uint32_t v[5];
-	bool operator==(const SphereKey &p_other) const { return memcmp(v, p_other.v, sizeof(v)) == 0; }
-};
-
-struct SphereKeyHasher {
-	static _FORCE_INLINE_ uint32_t hash(const SphereKey &p_key) { return hash_murmur3_buffer(p_key.v, sizeof(p_key.v)); }
-};
-
-SphereKey make_sphere_key(const float *p_sphere, float p_error) {
-	SphereKey k;
-	memcpy(k.v, p_sphere, sizeof(float) * 4);
-	memcpy(&k.v[4], &p_error, sizeof(float));
-	return k;
-}
-
-uint32_t spread_bits(uint32_t x) {
-	x &= 0x3ff;
-	x = (x | (x << 16)) & 0x030000FF;
-	x = (x | (x << 8)) & 0x0300F00F;
-	x = (x | (x << 4)) & 0x030C30C3;
-	x = (x | (x << 2)) & 0x09249249;
-	return x;
-}
-
-struct Unit {
-	int level = 0;
-	bool root = false;
-	uint32_t morton = 0;
-	uint32_t index_count = 0;
-	LocalVector<int> clusters;
-	LocalVector<int> deps; // Units holding the coarser clusters this group's clusters replace.
-};
-
-struct UnitOrder {
-	const Unit *units = nullptr;
-	bool operator()(int a, int b) const {
-		const Unit &ua = units[a];
-		const Unit &ub = units[b];
-		if (ua.root != ub.root) {
-			return ua.root; // Roots first: they are pinned.
-		}
-		if (ua.level != ub.level) {
-			return ua.level > ub.level; // Coarse first: a unit only refines units before it.
-		}
-		return ua.morton < ub.morton;
-	}
-};
-
 constexpr uint32_t REFRESH_FRAMES = 32; // Cuts are remade this often, so every view reports the pages it uses.
 constexpr uint32_t UNUSED_FRAMES = 2 * REFRESH_FRAMES; // Pages no view used for this long can be evicted.
 constexpr uint32_t IDLE_FRAMES = 600; // A surface no view drew for this long goes back to its pinned pages.
 constexpr uint32_t INSTALLS_PER_FRAME = 64; // Pages, for all surfaces.
 constexpr uint32_t MIN_EXTRA_SLOTS = 16;
+constexpr uint32_t MAX_READS = 64; // Page reads queued or running, for all surfaces.
+constexpr uint32_t MAX_LOADED = 256; // Pages read and waiting for a slot, per surface.
 
 } // namespace
 
-bool MeshStorage::_cluster_stream_setup(Mesh *p_mesh, Mesh::Surface &s, const RenderingServerTypes::SurfaceData &p_original, const LocalVector<int> &p_order, Vector<uint8_t> &r_clusters) {
+bool MeshStorage::_cluster_stream_setup(Mesh *p_mesh, Mesh::Surface &s, const Ref<ClusterLODPages> &p_pages, const LocalVector<int> &p_order, Vector<uint8_t> &r_clusters) {
 	typedef ClusterStream CS;
-	const int cluster_count = p_original.cluster_info.size() / 4;
-	const int32_t *info = p_original.cluster_info.ptr();
-	const float *bounds = p_original.cluster_bounds.ptr();
-	const int32_t *indices = p_original.cluster_indices.ptr();
-	const uint32_t vertex_count = p_original.vertex_count;
-
-	uint32_t offsets[RSE::ARRAY_MAX];
-	uint32_t vs, ns, as, ss;
-	RS::get_singleton()->mesh_surface_make_offsets_from_format(s.format, vertex_count, p_original.index_count, offsets, vs, ns, as, ss);
-	ERR_FAIL_COND_V(uint64_t(p_original.vertex_data.size()) != uint64_t(vs + ns) * vertex_count, false);
-	ERR_FAIL_COND_V(uint64_t(p_original.attribute_data.size()) != uint64_t(as) * vertex_count, false);
-
-	// Units: DAG groups (swapped for their parents as a whole) and root clusters (always resident).
-	int group_count = 0;
+	const ClusterLODPages &src = **p_pages;
+	const int cluster_count = s.cluster_lod->cluster_count;
+	ERR_FAIL_COND_V(int(src.clusters.size()) != cluster_count || src.format != s.format, false);
+	const int32_t *info = s.cluster_lod->info.ptr();
+	const float *bounds = s.cluster_lod->bounds.ptr();
+	const uint32_t pinned = src.pinned_count;
 	for (int i = 0; i < cluster_count; i++) {
-		group_count = MAX(group_count, info[i * 4 + 3] + 1);
-	}
-	LocalVector<int> unit_of;
-	unit_of.resize(cluster_count);
-	int unit_count = group_count;
-	for (int i = 0; i < cluster_count; i++) {
-		unit_of[i] = info[i * 4 + 3] >= 0 ? info[i * 4 + 3] : unit_count++;
-	}
-	// The group of finer clusters a cluster replaces: the group whose parent sphere and error are the cluster's own.
-	HashMap<SphereKey, int, SphereKeyHasher> group_by_parent;
-	for (int i = 0; i < cluster_count; i++) {
-		if (info[i * 4 + 3] >= 0) {
-			group_by_parent.insert(make_sphere_key(bounds + i * 16 + 5, bounds[i * 16 + 9]), info[i * 4 + 3]);
-		}
-	}
-	LocalVector<int> source_of;
-	source_of.resize(cluster_count);
-	const AABB &box = s.cluster_lod->sphere_bounds;
-	LocalVector<Unit> units;
-	units.resize(unit_count);
-	for (int i = 0; i < cluster_count; i++) {
-		source_of[i] = -1;
-		if (info[i * 4 + 2] > 0) {
-			HashMap<SphereKey, int, SphereKeyHasher>::Iterator it = group_by_parent.find(make_sphere_key(bounds + i * 16, bounds[i * 16 + 4]));
-			if (it) {
-				source_of[i] = it->value;
-			}
-		}
-		Unit &u = units[unit_of[i]];
-		if (u.clusters.is_empty()) {
-			u.level = info[i * 4 + 2];
-			u.root = info[i * 4 + 3] < 0;
-			const Vector3 rel = (Vector3(bounds[i * 16], bounds[i * 16 + 1], bounds[i * 16 + 2]) - box.position) / box.size.max(Vector3(1e-6, 1e-6, 1e-6));
-			const uint32_t x = CLAMP(int(rel.x * 1023.0f), 0, 1023);
-			const uint32_t y = CLAMP(int(rel.y * 1023.0f), 0, 1023);
-			const uint32_t z = CLAMP(int(rel.z * 1023.0f), 0, 1023);
-			u.morton = spread_bits(x) | (spread_bits(y) << 1) | (spread_bits(z) << 2);
-		}
-		u.clusters.push_back(i);
-		u.index_count += info[i * 4 + 1];
-	}
-	for (int i = 0; i < cluster_count; i++) {
-		if (source_of[i] >= 0) {
-			LocalVector<int> &deps = units[source_of[i]].deps;
-			if (!deps.has(unit_of[i])) {
-				deps.push_back(unit_of[i]);
-			}
-		}
-	}
-	LocalVector<int> unit_order;
-	unit_order.resize(unit_count);
-	for (int u = 0; u < unit_count; u++) {
-		ERR_FAIL_COND_V(units[u].clusters.is_empty() || units[u].index_count > CS::SLOT_INDICES, false);
-		unit_order[u] = u;
-	}
-	SortArray<int, UnitOrder> sorter;
-	sorter.compare.units = units.ptr();
-	sorter.sort(unit_order.ptr(), unit_count);
-
-	// Pack units into pages, each page with its own vertices.
-	ClusterStream *st = memnew(ClusterStream);
-	LocalVector<uint32_t> page_mark; // Per vertex: the page that has it.
-	page_mark.resize(vertex_count);
-	LocalVector<uint32_t> unit_mark; // Per vertex: the unit last counted.
-	unit_mark.resize(vertex_count);
-	LocalVector<uint32_t> local_of;
-	local_of.resize(vertex_count);
-	for (uint32_t v = 0; v < vertex_count; v++) {
-		page_mark[v] = CS::NONE;
-		unit_mark[v] = CS::NONE;
-	}
-	LocalVector<uint32_t> page_of_unit;
-	page_of_unit.resize(unit_count);
-	LocalVector<uint32_t> cluster_page;
-	cluster_page.resize(cluster_count);
-	LocalVector<uint32_t> cluster_first;
-	cluster_first.resize(cluster_count);
-	LocalVector<uint8_t> page_has_root;
-	uint32_t total_indices = 0;
-	for (int k = 0; k < unit_count; k++) {
-		const int u = unit_order[k];
-		const Unit &unit = units[u];
-		uint32_t new_vertices = 0;
-		uint32_t unit_vertices = 0;
-		const uint32_t current = st->pages.is_empty() ? CS::NONE : st->pages.size() - 1;
-		for (int c : unit.clusters) {
-			const int32_t *ci = indices + info[c * 4 + 0];
-			for (int j = 0; j < info[c * 4 + 1]; j++) {
-				const uint32_t v = ci[j];
-				if (unit_mark[v] != uint32_t(u)) {
-					unit_mark[v] = u;
-					unit_vertices++;
-					if (page_mark[v] != current) {
-						new_vertices++;
-					}
-				}
-			}
-		}
-		if (unit_vertices > CS::SLOT_VERTICES) {
-			memdelete(st);
-			ERR_FAIL_V_MSG(false, "Cluster LOD group has too many vertices to stream.");
-		}
-		if (current == CS::NONE || st->pages[current].vertex_count + new_vertices > CS::SLOT_VERTICES || st->pages[current].index_count + unit.index_count > CS::SLOT_INDICES) {
-			CS::Page page;
-			page.vertex_from = st->page_vertices.size();
-			page.index_from = st->page_indices.size();
-			st->pages.push_back(page);
-			page_has_root.push_back(0);
-		}
-		const uint32_t p = st->pages.size() - 1;
-		CS::Page &page = st->pages[p];
-		page_of_unit[u] = p;
-		if (unit.root) {
-			page_has_root[p] = 1;
-		}
-		for (int c : unit.clusters) {
-			cluster_page[c] = p;
-			cluster_first[c] = page.index_count;
-			const int32_t *ci = indices + info[c * 4 + 0];
-			for (int j = 0; j < info[c * 4 + 1]; j++) {
-				const uint32_t v = ci[j];
-				if (page_mark[v] != p) {
-					page_mark[v] = p;
-					local_of[v] = page.vertex_count++;
-					st->page_vertices.push_back(v);
-				}
-				st->page_indices.push_back(local_of[v]);
-			}
-			page.index_count += info[c * 4 + 1];
-		}
-		total_indices += unit.index_count;
+		ERR_FAIL_COND_V(src.clusters[i].first + uint32_t(info[i * 4 + 1]) > src.pages[src.clusters[i].page].index_count, false);
 	}
 
-	// Page dependencies: the pages of the coarser units its groups refine.
+	// The pinned pages: uploaded now, and the surface's own indices and mesh LODs are cuts of them.
+	LocalVector<Vector<uint8_t>> pinned_data;
+	pinned_data.resize(pinned);
 	{
-		LocalVector<LocalVector<int>> units_of_page;
-		units_of_page.resize(st->pages.size());
-		for (int u = 0; u < unit_count; u++) {
-			units_of_page[page_of_unit[u]].push_back(u);
-		}
-		LocalVector<uint32_t> dep_mark;
-		dep_mark.resize(st->pages.size());
-		for (uint32_t p = 0; p < st->pages.size(); p++) {
-			dep_mark[p] = CS::NONE;
-		}
-		for (uint32_t p = 0; p < st->pages.size(); p++) {
-			CS::Page &page = st->pages[p];
-			page.dep_from = st->page_deps.size();
-			for (int u : units_of_page[p]) {
-				for (int d : units[u].deps) {
-					const uint32_t dp = page_of_unit[d];
-					if (dp != p && dep_mark[dp] != p) {
-						ERR_FAIL_COND_V(dp > p, (memdelete(st), false)); // Packed coarse first.
-						dep_mark[dp] = p;
-						st->page_deps.push_back(dp);
-					}
-				}
-			}
-			page.dep_count = st->page_deps.size() - page.dep_from;
+		Ref<FileAccess> f;
+		for (uint32_t p = 0; p < pinned; p++) {
+			ERR_FAIL_COND_V(src.read_page(p, pinned_data[p], f) != OK, false);
 		}
 	}
+	auto add_cluster = [&](int p_cluster, LocalVector<uint32_t> &r_indices) {
+		const ClusterLODPages::Cluster &cl = src.clusters[p_cluster];
+		const uint16_t *pi = src.page_indices(pinned_data[cl.page].ptr(), cl.page) + cl.first;
+		for (int j = 0; j < info[p_cluster * 4 + 1]; j++) {
+			r_indices.push_back(cl.page * CS::SLOT_VERTICES + pi[j]);
+		}
+	};
 
-	// Pinned: the pages with roots and the coarsest pages up to 1/64 of the data (any prefix is closed under dependencies).
-	uint32_t pinned = 0;
-	uint32_t pinned_indices = 0;
-	while (pinned < st->pages.size() && (page_has_root[pinned] || pinned_indices + st->pages[pinned].index_count <= total_indices / 64)) {
-		pinned_indices += st->pages[pinned].index_count;
-		pinned++;
-	}
-	pinned = MAX(pinned, 1u);
-	st->pinned_count = pinned;
-
-	// The surface's own indices: the finest cut of the pinned pages (drawn where clusters are not: MultiMesh, Mobile...).
+	// The surface's own indices: the finest cut of the pinned pages (drawn where clusters are not).
 	LocalVector<uint32_t> fallback;
-	for (int i = 0; i < cluster_count; i++) {
-		const uint32_t p = cluster_page[i];
-		if (p < pinned && (source_of[i] < 0 || page_of_unit[source_of[i]] >= pinned)) {
-			const uint32_t *pi = st->page_indices.ptr() + st->pages[p].index_from + cluster_first[i];
-			for (int j = 0; j < info[i * 4 + 1]; j++) {
-				fallback.push_back(p * CS::SLOT_VERTICES + pi[j]);
-			}
-		}
-	}
-	ERR_FAIL_COND_V(fallback.is_empty(), (memdelete(st), false));
-	// Its error, and coarser cuts of the pinned pages at doubling errors: the surface's mesh LODs, so instances
-	// far enough away draw one of them (one draw, no cut to pick), as surfaces that are not streamed do.
 	float fallback_error = 0.0;
 	for (int i = 0; i < cluster_count; i++) {
-		const uint32_t p = cluster_page[i];
-		if (p < pinned && (source_of[i] < 0 || page_of_unit[source_of[i]] >= pinned)) {
+		const ClusterLODPages::Cluster &cl = src.clusters[i];
+		if (cl.page < pinned && (cl.source_page == CS::NONE || cl.source_page >= pinned)) {
+			add_cluster(i, fallback);
 			fallback_error = MAX(fallback_error, bounds[i * 16 + 4]);
 		}
 	}
+	ERR_FAIL_COND_V(fallback.is_empty(), false);
+	// Coarser cuts of the pinned pages at doubling errors: the surface's mesh LODs, so instances far enough
+	// away draw one of them (one draw, no cut to pick), as surfaces that are not streamed do.
 	LocalVector<LocalVector<uint32_t>> lod_indices;
 	LocalVector<float> lod_errors;
 	float lod_error = MAX(fallback_error, 1e-6f);
@@ -317,13 +100,9 @@ bool MeshStorage::_cluster_stream_setup(Mesh *p_mesh, Mesh::Surface &s, const Re
 		bool complete = true;
 		for (int i = 0; i < cluster_count && complete; i++) {
 			if (bounds[i * 16 + 9] > lod_error && bounds[i * 16 + 4] <= lod_error) {
-				const uint32_t p = cluster_page[i];
-				complete = p < pinned;
+				complete = src.clusters[i].page < pinned;
 				if (complete) {
-					const uint32_t *pi = st->page_indices.ptr() + st->pages[p].index_from + cluster_first[i];
-					for (int j = 0; j < info[i * 4 + 1]; j++) {
-						cut.push_back(p * CS::SLOT_VERTICES + pi[j]);
-					}
+					add_cluster(i, cut);
 				}
 			}
 		}
@@ -344,19 +123,22 @@ bool MeshStorage::_cluster_stream_setup(Mesh *p_mesh, Mesh::Surface &s, const Re
 	uint32_t *cp = reinterpret_cast<uint32_t *>(cluster_pages.ptrw());
 	float *c = reinterpret_cast<float *>(r_clusters.ptrw());
 	for (int j = 0; j < cluster_count; j++) {
-		const int i = p_order[j];
-		memcpy(&c[j * 16 + 14], &cluster_first[i], sizeof(uint32_t));
-		cp[j * 2 + 0] = cluster_page[i];
-		cp[j * 2 + 1] = source_of[i] >= 0 ? page_of_unit[source_of[i]] : CS::NONE;
+		const ClusterLODPages::Cluster &cl = src.clusters[p_order[j]];
+		memcpy(&c[j * 16 + 14], &cl.first, sizeof(uint32_t));
+		cp[j * 2 + 0] = cl.page;
+		cp[j * 2 + 1] = cl.source_page;
 	}
 
+	ClusterStream *st = memnew(ClusterStream);
 	st->id = cluster_stream_next_id++;
-	st->original = p_original;
-	st->vertex_stride = vs;
-	st->normal_stride = ns;
-	st->attrib_stride = as;
+	st->source = p_pages;
+	st->vertex_stride = src.vertex_stride;
+	st->normal_stride = src.normal_stride;
+	st->attrib_stride = src.attrib_stride;
+	st->pages.resize(src.pages.size());
+	st->pinned_count = pinned;
 
-	// The surface's buffers become the pools (the data stays in RAM).
+	// The surface's buffers become the pools.
 	if (s.vertex_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(s.vertex_buffer);
 		s.vertex_buffer = RID();
@@ -401,10 +183,11 @@ bool MeshStorage::_cluster_stream_setup(Mesh *p_mesh, Mesh::Surface &s, const Re
 	}
 	_cluster_stream_resize(s, MIN(st->pages.size(), pinned + MIN_EXTRA_SLOTS));
 	for (uint32_t p = 0; p < pinned; p++) {
-		for (uint32_t d = 0; d < st->pages[p].dep_count; d++) {
-			st->pages[st->page_deps[st->pages[p].dep_from + d]].resident_dependents++;
+		const ClusterLODPages::Page &page = src.pages[p];
+		for (uint32_t d = 0; d < page.dep_count; d++) {
+			st->pages[src.deps[page.dep_from + d]].resident_dependents++;
 		}
-		_cluster_stream_upload(s, p, p);
+		_cluster_stream_upload(s, p, p, pinned_data[p].ptr());
 	}
 
 	s.cluster_lod->stream_cluster_pages = RD::get_singleton()->storage_buffer_create(cluster_pages.size(), cluster_pages);
@@ -418,18 +201,31 @@ bool MeshStorage::_cluster_stream_setup(Mesh *p_mesh, Mesh::Surface &s, const Re
 	zero.resize_initialized(st->pages.size() * 2 * sizeof(uint32_t));
 	s.cluster_lod->stream_requests = RD::get_singleton()->storage_buffer_create(zero.size(), zero);
 	cluster_streams.insert(st->id, &s);
-	uint32_t root_pages = 0;
-	while (root_pages < st->pages.size() && page_has_root[root_pages]) {
-		root_pages++;
-	}
-	print_verbose(vformat("Cluster LOD streaming: %d pages (%d with roots), %d pinned (%d of %d triangles), pool %.1f MiB.", st->pages.size(), root_pages, pinned, pinned_indices / 3, total_indices / 3, st->pool_bytes / 1048576.0));
+	print_verbose(vformat("Cluster LOD streaming: %d pages, %d pinned (%d of %d triangles), pool %.1f MiB, %s.", st->pages.size(), pinned, fallback.size() / 3, src.index_count / 3, st->pool_bytes / 1048576.0, src.is_file() ? "from " + src.get_path() : String("in RAM")));
 	return true;
 }
 
-void MeshStorage::_cluster_stream_free(Mesh::Surface &s, bool p_restore) {
+RenderingServerTypes::SurfaceData MeshStorage::_cluster_stream_rebuild(const Mesh::Surface &s) const {
+	RenderingServerTypes::SurfaceData d;
+	d.format = s.format;
+	d.primitive = s.primitive;
+	d.aabb = s.aabb;
+	d.uv_scale = s.uv_scale;
+	d.cluster_info = s.cluster_lod->info;
+	d.cluster_bounds = s.cluster_lod->bounds;
+	ERR_FAIL_COND_V(s.cluster_lod->stream->source->rebuild(d) != OK, RenderingServerTypes::SurfaceData());
+	return d;
+}
+
+void MeshStorage::_cluster_stream_free(Mesh::Surface &s, bool p_restore, const RenderingServerTypes::SurfaceData *p_data) {
 	ClusterStream *st = s.cluster_lod->stream;
 	if (!st) {
 		return;
+	}
+	RenderingServerTypes::SurfaceData rebuilt;
+	if (p_restore && !p_data) {
+		rebuilt = _cluster_stream_rebuild(s);
+		p_data = &rebuilt;
 	}
 	cluster_streams.erase(st->id);
 	cluster_stream_pool_bytes -= st->pool_bytes;
@@ -441,7 +237,7 @@ void MeshStorage::_cluster_stream_free(Mesh::Surface &s, bool p_restore) {
 
 	if (p_restore) {
 		// Back to the surface's own buffers (as mesh_add_surface makes them).
-		const RenderingServerTypes::SurfaceData &d = st->original;
+		const RenderingServerTypes::SurfaceData &d = *p_data;
 		RD::get_singleton()->free_rid(s.vertex_buffer);
 		if (s.attribute_buffer.is_valid()) {
 			RD::get_singleton()->free_rid(s.attribute_buffer);
@@ -509,8 +305,9 @@ void MeshStorage::_cluster_stream_resize(Mesh::Surface &s, uint32_t p_slot_count
 			page.resident_dependents = 0;
 		}
 		for (uint32_t p = 0; p < st->pinned_count; p++) {
-			for (uint32_t d = 0; d < st->pages[p].dep_count; d++) {
-				st->pages[st->page_deps[st->pages[p].dep_from + d]].resident_dependents++;
+			const ClusterLODPages::Page &info = st->source->pages[p];
+			for (uint32_t d = 0; d < info.dep_count; d++) {
+				st->pages[st->source->deps[info.dep_from + d]].resident_dependents++;
 			}
 		}
 		keep = st->pinned_count;
@@ -591,45 +388,84 @@ void MeshStorage::_cluster_stream_resize(Mesh::Surface &s, uint32_t p_slot_count
 	s.cluster_lod->stream_version++;
 }
 
-void MeshStorage::_cluster_stream_upload(Mesh::Surface &s, uint32_t p_page, uint32_t p_slot) {
+void MeshStorage::_cluster_stream_upload(Mesh::Surface &s, uint32_t p_page, uint32_t p_slot, const uint8_t *p_data) {
 	typedef ClusterStream CS;
 	ClusterStream *st = s.cluster_lod->stream;
-	const CS::Page &page = st->pages[p_page];
+	const ClusterLODPages &src = **st->source;
+	const ClusterLODPages::Page &page = src.pages[p_page];
 	const uint32_t vs = st->vertex_stride;
 	const uint32_t ns = st->normal_stride;
 	const uint32_t as = st->attrib_stride;
 	const uint32_t n = page.vertex_count;
-	const uint32_t *verts = st->page_vertices.ptr() + page.vertex_from;
-	const uint8_t *vertex_data = st->original.vertex_data.ptr();
-	const uint8_t *normal_data = vertex_data + uint64_t(st->original.vertex_count) * vs;
-	const uint8_t *attrib_data = st->original.attribute_data.ptr();
-
-	LocalVector<uint8_t> data;
-	data.resize(MAX(n * MAX(vs, MAX(ns, as)), page.index_count * uint32_t(sizeof(uint32_t))));
-	uint8_t *w = data.ptr();
-	for (uint32_t j = 0; j < n; j++) {
-		memcpy(w + j * vs, vertex_data + uint64_t(verts[j]) * vs, vs);
-	}
-	RD::get_singleton()->buffer_update(s.vertex_buffer, uint64_t(p_slot) * CS::SLOT_VERTICES * vs, n * vs, w);
+	RD::get_singleton()->buffer_update(s.vertex_buffer, uint64_t(p_slot) * CS::SLOT_VERTICES * vs, n * vs, p_data);
 	if (ns) {
-		for (uint32_t j = 0; j < n; j++) {
-			memcpy(w + j * ns, normal_data + uint64_t(verts[j]) * ns, ns);
-		}
-		RD::get_singleton()->buffer_update(s.vertex_buffer, uint64_t(s.vertex_count) * vs + uint64_t(p_slot) * CS::SLOT_VERTICES * ns, n * ns, w);
+		RD::get_singleton()->buffer_update(s.vertex_buffer, uint64_t(s.vertex_count) * vs + uint64_t(p_slot) * CS::SLOT_VERTICES * ns, n * ns, src.page_normals(p_data, p_page));
 	}
 	if (as) {
-		for (uint32_t j = 0; j < n; j++) {
-			memcpy(w + j * as, attrib_data + uint64_t(verts[j]) * as, as);
-		}
-		RD::get_singleton()->buffer_update(s.attribute_buffer, uint64_t(p_slot) * CS::SLOT_VERTICES * as, n * as, w);
+		RD::get_singleton()->buffer_update(s.attribute_buffer, uint64_t(p_slot) * CS::SLOT_VERTICES * as, n * as, src.page_attributes(p_data, p_page));
 	}
-	uint32_t *iw = reinterpret_cast<uint32_t *>(w);
-	const uint32_t *src = st->page_indices.ptr() + page.index_from;
+	LocalVector<uint32_t> indices;
+	indices.resize(page.index_count);
+	const uint16_t *local = src.page_indices(p_data, p_page);
 	const uint32_t base = p_slot * CS::SLOT_VERTICES;
 	for (uint32_t j = 0; j < page.index_count; j++) {
-		iw[j] = base + src[j];
+		indices[j] = base + local[j];
 	}
-	RD::get_singleton()->buffer_update(s.cluster_lod->index_buffer, uint64_t(p_slot) * CS::SLOT_INDICES * sizeof(uint32_t), page.index_count * sizeof(uint32_t), iw);
+	RD::get_singleton()->buffer_update(s.cluster_lod->index_buffer, uint64_t(p_slot) * CS::SLOT_INDICES * sizeof(uint32_t), page.index_count * sizeof(uint32_t), indices.ptr());
+}
+
+void MeshStorage::_cluster_io_thread(void *p_userdata) {
+	ClusterStreamIO *io = static_cast<ClusterStreamIO *>(p_userdata);
+	Ref<FileAccess> file;
+	while (true) {
+		io->semaphore.wait();
+		if (io->exit.is_set()) {
+			break;
+		}
+		ClusterStreamIO::Request request;
+		{
+			MutexLock lock(io->mutex);
+			if (io->request_from >= io->requests.size()) {
+				continue;
+			}
+			request = io->requests[io->request_from++];
+			if (io->request_from == io->requests.size()) {
+				io->requests.clear();
+				io->request_from = 0;
+			}
+		}
+		ClusterStreamIO::Result result;
+		result.id = request.id;
+		result.page = request.page;
+		if (request.source->read_page(request.page, result.data, file) != OK) {
+			result.data = Vector<uint8_t>(); // Read again when asked again.
+		}
+		MutexLock lock(io->mutex);
+		io->results.push_back(result);
+	}
+}
+
+void MeshStorage::_cluster_stream_read(Mesh::Surface &s, uint32_t p_page) {
+	ClusterStream *st = s.cluster_lod->stream;
+	if (st->pages[p_page].reading || st->loaded.has(p_page)) {
+		return;
+	}
+	if (!cluster_io) {
+		cluster_io = memnew(ClusterStreamIO);
+		cluster_io->thread.start(&MeshStorage::_cluster_io_thread, cluster_io);
+	}
+	MutexLock lock(cluster_io->mutex);
+	if (cluster_io->in_flight >= MAX_READS) {
+		return;
+	}
+	cluster_io->in_flight++;
+	ClusterStreamIO::Request request;
+	request.id = st->id;
+	request.page = p_page;
+	request.source = st->source;
+	cluster_io->requests.push_back(request);
+	st->pages[p_page].reading = true;
+	cluster_io->semaphore.post();
 }
 
 uint32_t MeshStorage::_cluster_stream_alloc_slot(Mesh::Surface &s, uint64_t p_frame) {
@@ -667,8 +503,9 @@ uint32_t MeshStorage::_cluster_stream_alloc_slot(Mesh::Surface &s, uint64_t p_fr
 	CS::Page &page = st->pages[best];
 	const uint32_t slot = page.slot;
 	page.slot = CS::NONE;
-	for (uint32_t d = 0; d < page.dep_count; d++) {
-		st->pages[st->page_deps[page.dep_from + d]].resident_dependents--;
+	const ClusterLODPages::Page &info = st->source->pages[best];
+	for (uint32_t d = 0; d < info.dep_count; d++) {
+		st->pages[st->source->deps[info.dep_from + d]].resident_dependents--;
 	}
 	st->table_dirty = true;
 	return slot;
@@ -677,28 +514,47 @@ uint32_t MeshStorage::_cluster_stream_alloc_slot(Mesh::Surface &s, uint64_t p_fr
 bool MeshStorage::_cluster_stream_install(Mesh::Surface &s, uint32_t p_page, uint64_t p_frame, uint32_t &r_budget) {
 	typedef ClusterStream CS;
 	ClusterStream *st = s.cluster_lod->stream;
+	const ClusterLODPages &src = **st->source;
 	st->pages[p_page].last_used = p_frame; // Also keeps it while the pages refining it come in.
 	if (st->pages[p_page].slot != CS::NONE) {
 		return true;
 	}
 	// The coarser pages first: a page only becomes resident after the ones it refines.
-	for (uint32_t d = 0; d < st->pages[p_page].dep_count; d++) {
-		if (!_cluster_stream_install(s, st->page_deps[st->pages[p_page].dep_from + d], p_frame, r_budget)) {
-			return false;
+	const ClusterLODPages::Page &info = src.pages[p_page];
+	bool deps_resident = true;
+	for (uint32_t d = 0; d < info.dep_count; d++) {
+		if (!_cluster_stream_install(s, src.deps[info.dep_from + d], p_frame, r_budget)) {
+			deps_resident = false; // Keep going: their reads can run together.
 		}
 	}
-	if (r_budget == 0) {
+	// The page's data: read from the file on the worker thread, or from RAM.
+	HashMap<uint32_t, Vector<uint8_t>>::Iterator loaded = st->loaded.find(p_page);
+	Vector<uint8_t> data;
+	if (loaded) {
+		data = loaded->value;
+	} else if (src.is_file()) {
+		_cluster_stream_read(s, p_page);
 		return false;
+	}
+	if (!deps_resident || r_budget == 0) {
+		return false;
+	}
+	if (!loaded) {
+		Ref<FileAccess> none;
+		ERR_FAIL_COND_V(src.read_page(p_page, data, none) != OK, false);
 	}
 	const uint32_t slot = _cluster_stream_alloc_slot(s, p_frame);
 	if (slot == CS::NONE) {
 		return false;
 	}
-	_cluster_stream_upload(s, p_page, slot);
+	_cluster_stream_upload(s, p_page, slot, data.ptr());
+	if (loaded) {
+		st->loaded.remove(loaded);
+	}
 	CS::Page &page = st->pages[p_page];
 	page.slot = slot;
-	for (uint32_t d = 0; d < page.dep_count; d++) {
-		st->pages[st->page_deps[page.dep_from + d]].resident_dependents++;
+	for (uint32_t d = 0; d < info.dep_count; d++) {
+		st->pages[src.deps[info.dep_from + d]].resident_dependents++;
 	}
 	st->table_dirty = true;
 	r_budget--;
@@ -734,7 +590,11 @@ void MeshStorage::_cluster_stream_process(Mesh::Surface &s, uint64_t p_frame, ui
 	st->readback = Vector<uint8_t>();
 	requests.sort();
 	for (const Request &r : requests) {
-		if (r_budget == 0 || !_cluster_stream_install(s, r.page, p_frame, r_budget)) {
+		if (r_budget == 0) {
+			break;
+		}
+		// Pages not read yet are queued for reading (and installed when read): go on with the next.
+		if (!_cluster_stream_install(s, r.page, p_frame, r_budget) && !st->source->is_file()) {
 			break;
 		}
 	}
@@ -768,8 +628,8 @@ void MeshStorage::mesh_cluster_lod_disable_streaming(RID p_mesh) {
 	for (uint32_t i = 0; i < mesh->surface_count; i++) {
 		Mesh::Surface &s = *mesh->surfaces[i];
 		if (s.cluster_lod && s.cluster_lod->stream) {
-			// Set again from the data in RAM: the surface gets its own buffers back, the clusters stay.
-			const RenderingServerTypes::SurfaceData original = s.cluster_lod->stream->original;
+			// Set again from its pages made whole: the surface gets its own buffers back, the clusters stay.
+			const RenderingServerTypes::SurfaceData original = _cluster_stream_rebuild(s);
 			_mesh_surface_set_cluster_lod(mesh, i, original.cluster_indices, original.cluster_info, original.cluster_bounds, &original);
 		}
 	}
@@ -801,9 +661,44 @@ void MeshStorage::cluster_lod_streams_update() {
 	}
 	cluster_stream_frame = frame;
 	uint32_t budget = INSTALLS_PER_FRAME;
+	if (cluster_io) {
+		// Pages read since the last frame.
+		LocalVector<ClusterStreamIO::Result> results;
+		{
+			MutexLock lock(cluster_io->mutex);
+			results = cluster_io->results;
+			cluster_io->results.clear();
+			cluster_io->in_flight -= results.size();
+		}
+		for (ClusterStreamIO::Result &r : results) {
+			HashMap<uint64_t, Mesh::Surface *>::Iterator it = cluster_streams.find(r.id);
+			if (!it) {
+				continue; // Freed meanwhile.
+			}
+			ClusterStream *st = it->value->cluster_lod->stream;
+			st->pages[r.page].reading = false;
+			if (!r.data.is_empty() && st->loaded.size() < MAX_LOADED) {
+				st->loaded.insert(r.page, r.data);
+			}
+		}
+	}
 	for (KeyValue<uint64_t, Mesh::Surface *> &E : cluster_streams) {
 		Mesh::Surface &s = *E.value;
 		ClusterStream *st = s.cluster_lod->stream;
+		if (!st->loaded.is_empty()) {
+			// Install what was read, coarse first (a page waits for the pages it refines).
+			LocalVector<uint32_t> ready;
+			for (const KeyValue<uint32_t, Vector<uint8_t>> &L : st->loaded) {
+				ready.push_back(L.key);
+			}
+			ready.sort();
+			for (uint32_t p : ready) {
+				if (budget == 0) {
+					break;
+				}
+				_cluster_stream_install(s, p, frame, budget);
+			}
+		}
 		if (st->has_readback) {
 			_cluster_stream_process(s, frame, budget);
 		}
@@ -818,6 +713,7 @@ void MeshStorage::cluster_lod_streams_update() {
 		const uint32_t min_slots = MIN(uint32_t(st->pages.size()), st->pinned_count + MIN_EXTRA_SLOTS);
 		if (st->slot_count > min_slots && frame > st->last_request_frame + IDLE_FRAMES) {
 			_cluster_stream_resize(s, min_slots); // Not drawn for a while: give the memory back.
+			st->loaded.clear();
 		}
 		if ((frame + st->id) % REFRESH_FRAMES == 0) {
 			s.cluster_lod->stream_version++; // Every view remakes its cut and reports the pages it uses.

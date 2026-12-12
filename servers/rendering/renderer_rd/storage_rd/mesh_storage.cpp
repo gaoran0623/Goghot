@@ -193,6 +193,13 @@ MeshStorage::MeshStorage() {
 }
 
 MeshStorage::~MeshStorage() {
+	if (cluster_io) {
+		cluster_io->exit.set();
+		cluster_io->semaphore.post();
+		cluster_io->thread.wait_to_finish();
+		memdelete(cluster_io);
+		cluster_io = nullptr;
+	}
 	//def buffers
 	for (int i = 0; i < DEFAULT_RD_BUFFER_MAX; i++) {
 		RD::get_singleton()->free_rid(mesh_default_rd_buffers[i]);
@@ -270,6 +277,44 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	ERR_FAIL_NULL(mesh);
 
 	ERR_FAIL_COND(mesh->surface_count == RSE::MAX_MESH_SURFACES);
+
+	if (!p_surface.cluster_pages_path.is_empty()) {
+		// Paged surface: streamed from its page file, or (where it cannot stream) made whole from it.
+		Ref<ClusterLODPages> pages;
+		pages.instantiate();
+		Error err = pages->open_file(p_surface.cluster_pages_path);
+		RenderingServerTypes::SurfaceData sd = p_surface;
+		sd.cluster_pages_path = String();
+		Mesh::Surface probe;
+		probe.format = sd.format;
+		probe.primitive = sd.primitive;
+		if (err == OK && _cluster_stream_allowed(mesh, probe)) {
+			// A placeholder surface; the streaming setup replaces its buffers with the page pools.
+			uint32_t offsets[RSE::ARRAY_MAX];
+			uint32_t vs, ns, as, ss;
+			RS::get_singleton()->mesh_surface_make_offsets_from_format(sd.format, 3, 3, offsets, vs, ns, as, ss);
+			sd.vertex_count = 3;
+			sd.vertex_data = Vector<uint8_t>();
+			sd.vertex_data.resize_initialized(3 * (vs + ns));
+			sd.attribute_data = Vector<uint8_t>();
+			sd.attribute_data.resize_initialized(3 * as);
+			sd.index_count = (sd.format & RSE::ARRAY_FORMAT_INDEX) ? 3 : 0;
+			sd.index_data = Vector<uint8_t>();
+			sd.index_data.resize_initialized(sd.index_count * sizeof(uint16_t));
+			sd.lods.clear();
+			sd.cluster_indices.clear();
+			cluster_pages_pending = pages;
+			mesh_add_surface(p_mesh, sd);
+			cluster_pages_pending.unref();
+			return;
+		}
+		if (err == OK) {
+			err = pages->rebuild(sd);
+		}
+		ERR_FAIL_COND_MSG(err != OK, vformat("Cannot read the cluster LOD pages of a mesh surface from '%s'.", p_surface.cluster_pages_path));
+		mesh_add_surface(p_mesh, sd);
+		return;
+	}
 
 #ifdef DEBUG_ENABLED
 	//do a validation, to catch errors first
@@ -523,7 +568,9 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	mesh->material_cache.clear();
 
 	if (!p_surface.cluster_info.is_empty()) {
-		_mesh_surface_set_cluster_lod(mesh, mesh->surface_count - 1, new_surface.cluster_indices, new_surface.cluster_info, new_surface.cluster_bounds, &new_surface);
+		const Ref<ClusterLODPages> pages = cluster_pages_pending;
+		cluster_pages_pending.unref();
+		_mesh_surface_set_cluster_lod(mesh, mesh->surface_count - 1, new_surface.cluster_indices, new_surface.cluster_info, new_surface.cluster_bounds, pages.is_valid() ? nullptr : &new_surface, pages);
 	}
 }
 
@@ -691,11 +738,11 @@ void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const 
 	_mesh_surface_set_cluster_lod(mesh, p_surface, p_indices, p_cluster_info, p_cluster_bounds, nullptr);
 }
 
-void MeshStorage::_cluster_lod_free(Mesh::Surface &s, bool p_restore) {
+void MeshStorage::_cluster_lod_free(Mesh::Surface &s, bool p_restore, const RenderingServerTypes::SurfaceData *p_data) {
 	if (!s.cluster_lod) {
 		return;
 	}
-	_cluster_stream_free(s, p_restore);
+	_cluster_stream_free(s, p_restore, p_data);
 	RD::get_singleton()->free_rid(s.cluster_lod->index_buffer);
 	RD::get_singleton()->free_rid(s.cluster_lod->cluster_buffer);
 	if (s.cluster_lod->vertex_format_buffer.is_valid()) {
@@ -732,21 +779,28 @@ void MeshStorage::_cluster_lod_update_vertex_format(Mesh::Surface &s) {
 	}
 }
 
-void MeshStorage::_mesh_surface_set_cluster_lod(Mesh *mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds, const RenderingServerTypes::SurfaceData *p_original) {
+bool MeshStorage::_cluster_stream_allowed(const Mesh *p_mesh, const Mesh::Surface &s) const {
+	// Only Forward+ draws clusters; MultiMesh and particles draw the surface itself.
+	return GLOBAL_GET("rendering/mesh_lod/cluster_lod/streaming") && OS::get_singleton()->get_current_rendering_method() == "forward_plus" && !p_mesh->cluster_stream_disabled &&
+			RD::get_singleton()->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT) && p_mesh->blend_shape_count == 0 && s.skin_buffer.is_null() && !(s.format & RSE::ARRAY_FORMAT_BONES) &&
+			s.primitive == RSE::PRIMITIVE_TRIANGLES;
+}
+
+void MeshStorage::_mesh_surface_set_cluster_lod(Mesh *mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds, const RenderingServerTypes::SurfaceData *p_original, const Ref<ClusterLODPages> &p_pages) {
 	Mesh::Surface &s = *mesh->surfaces[p_surface];
 
-	// A streamed surface keeps its data in RAM only: read it before its buffers are put back.
+	// A streamed surface's data is in its pages only: read it before its buffers are put back.
 	RenderingServerTypes::SurfaceData original;
-	if (!p_original && s.cluster_lod && s.cluster_lod->stream) {
-		original = s.cluster_lod->stream->original;
+	if (!p_original && !p_pages.is_valid() && s.cluster_lod && s.cluster_lod->stream) {
+		original = _cluster_stream_rebuild(s);
 		p_original = &original;
 	}
-	_cluster_lod_free(s, true);
+	_cluster_lod_free(s, true, p_original);
 
 	const int cluster_count = p_cluster_info.size() / 4;
 	if (cluster_count > 0) {
 		ERR_FAIL_COND_MSG(s.primitive != RSE::PRIMITIVE_TRIANGLES, "Cluster LOD needs a triangle surface.");
-		ERR_FAIL_COND(p_cluster_info.size() != cluster_count * 4 || p_cluster_bounds.size() != cluster_count * 16 || p_indices.is_empty());
+		ERR_FAIL_COND(p_cluster_info.size() != cluster_count * 4 || p_cluster_bounds.size() != cluster_count * 16 || (p_indices.is_empty() && p_pages.is_null()));
 
 		// Per cluster 16 values: own sphere, parent sphere, normal cone (axis, cutoff), own error, parent error, first index, index count.
 		Vector<uint8_t> clusters;
@@ -787,7 +841,7 @@ void MeshStorage::_mesh_surface_set_cluster_lod(Mesh *mesh, int p_surface, const
 					sphere_bounds.merge_with(box);
 				}
 			}
-			ERR_FAIL_COND(ci[0] < 0 || ci[1] < 0 || ci[0] + ci[1] > p_indices.size());
+			ERR_FAIL_COND(ci[0] < 0 || ci[1] < 0 || (p_pages.is_null() && ci[0] + ci[1] > p_indices.size()));
 			float *o = c + j * 16;
 			o[0] = cb[0];
 			o[1] = cb[1];
@@ -832,17 +886,21 @@ void MeshStorage::_mesh_surface_set_cluster_lod(Mesh *mesh, int p_surface, const
 			s.storage_buffers = true;
 		}
 
-		// Large static surfaces stream their clusters by pages; their data is kept in RAM.
-		// Only Forward+ draws clusters; MultiMesh and particles draw the surface itself.
-		const bool stream = GLOBAL_GET("rendering/mesh_lod/cluster_lod/streaming") && OS::get_singleton()->get_current_rendering_method() == "forward_plus" && !mesh->cluster_stream_disabled &&
-				RD::get_singleton()->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT) && mesh->blend_shape_count == 0 && s.skin_buffer.is_null() && !(s.format & RSE::ARRAY_FORMAT_BONES) && s.vertex_buffer.is_valid() &&
-				uint64_t(s.vertex_buffer_size) + s.attribute_buffer_size + uint64_t(p_indices.size()) * sizeof(int32_t) >= CLUSTER_STREAM_MIN_BYTES;
-		RenderingServerTypes::SurfaceData stream_data;
-		if (stream) {
-			stream_data = p_original ? *p_original : _mesh_surface_get_data(s);
-			stream_data.cluster_indices = p_indices;
-			stream_data.cluster_info = p_cluster_info;
-			stream_data.cluster_bounds = p_cluster_bounds;
+		// Large static surfaces stream their clusters by pages: from their page file, or else paged in RAM.
+		Ref<ClusterLODPages> pages = p_pages;
+		if (pages.is_null() && _cluster_stream_allowed(mesh, s) && s.vertex_buffer.is_valid() &&
+				uint64_t(s.vertex_buffer_size) + s.attribute_buffer_size + uint64_t(p_indices.size()) * sizeof(int32_t) >= ClusterLODPages::MIN_BYTES) {
+			RenderingServerTypes::SurfaceData data = p_original ? *p_original : _mesh_surface_get_data(s);
+			data.cluster_indices = p_indices;
+			data.cluster_info = p_cluster_info;
+			data.cluster_bounds = p_cluster_bounds;
+			Vector<uint8_t> bytes;
+			if (ClusterLODPages::build(data, bytes) == OK) {
+				pages.instantiate();
+				if (pages->open_memory(bytes) != OK) {
+					pages.unref();
+				}
+			}
 		}
 
 		s.cluster_lod = memnew(Mesh::Surface::ClusterLOD);
@@ -852,8 +910,14 @@ void MeshStorage::_mesh_surface_set_cluster_lod(Mesh *mesh, int p_surface, const
 		s.cluster_lod->info = p_cluster_info;
 		s.cluster_lod->bounds = p_cluster_bounds;
 
-		const bool streamed = stream && _cluster_stream_setup(mesh, s, stream_data, order, clusters);
+		const bool streamed = pages.is_valid() && _cluster_stream_setup(mesh, s, pages, order, clusters);
 		if (!streamed) {
+			if (p_indices.is_empty()) {
+				// A paged surface that could not stream: nothing to draw from.
+				memdelete(s.cluster_lod);
+				s.cluster_lod = nullptr;
+				ERR_FAIL_MSG("Cluster LOD streaming of a paged surface failed.");
+			}
 			s.cluster_lod->index_buffer = RD::get_singleton()->index_buffer_create(p_indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(reinterpret_cast<const uint8_t *>(p_indices.ptr()), p_indices.size() * sizeof(int32_t)), false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
 			s.cluster_lod->index_array = RD::get_singleton()->index_array_create(s.cluster_lod->index_buffer, 0, p_indices.size());
 		}
@@ -874,7 +938,7 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 RenderingServerTypes::SurfaceData MeshStorage::_mesh_surface_get_data(const Mesh::Surface &s) const {
 
 	if (s.cluster_lod && s.cluster_lod->stream) {
-		return s.cluster_lod->stream->original; // The GPU only has the resident pages.
+		return _cluster_stream_rebuild(s); // The GPU only has the resident pages.
 	}
 
 	RenderingServerTypes::SurfaceData sd;

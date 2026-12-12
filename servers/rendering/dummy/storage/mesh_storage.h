@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/templates/rid_owner.h"
+#include "servers/rendering/cluster_lod_pages.h"
 #include "servers/rendering/storage/mesh_storage.h"
 
 namespace RendererDummy {
@@ -99,6 +100,7 @@ public:
 		s->cluster_indices = p_surface.cluster_indices;
 		s->cluster_info = p_surface.cluster_info;
 		s->cluster_bounds = p_surface.cluster_bounds;
+		s->cluster_pages_path = p_surface.cluster_pages_path; // Made whole when asked for.
 		m->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
 	}
 
@@ -157,6 +159,13 @@ public:
 		ERR_FAIL_NULL_V(m, RenderingServerTypes::SurfaceData());
 		ERR_FAIL_INDEX_V(p_surface, m->surfaces.size(), RenderingServerTypes::SurfaceData());
 		RenderingServerTypes::SurfaceData s = m->surfaces[p_surface];
+		if (!s.cluster_pages_path.is_empty()) {
+			Ref<ClusterLODPages> pages;
+			pages.instantiate();
+			if (pages->open_file(s.cluster_pages_path) == OK && pages->rebuild(s) == OK) {
+				s.cluster_pages_path = String();
+			}
+		}
 		return s;
 	}
 

@@ -30,32 +30,50 @@
 
 #include "register_types.h"
 
+#include "cluster_lod_page_file.h"
 #include "mesh_cluster_lod.h"
 
 #include "core/object/class_db.h"
 
 #ifdef TOOLS_ENABLED
 #include "editor/cluster_lod_import_plugin.h"
+#include "editor/editor_node.h"
+#include "editor/export/editor_export.h"
 #endif
 
 #ifdef TOOLS_ENABLED
 static Ref<ClusterLODImportPlugin> import_plugin;
+
+static void _editor_init() {
+	Ref<ClusterLODExportPlugin> export_plugin;
+	export_plugin.instantiate();
+	EditorExport::get_singleton()->add_export_plugin(export_plugin);
+}
 #endif
+static Ref<ResourceFormatLoaderClusterLODPages> page_file_loader;
 
 void initialize_cluster_lod_module(ModuleInitializationLevel p_level) {
 	if (p_level == MODULE_INITIALIZATION_LEVEL_SCENE) {
 		GDREGISTER_CLASS(MeshClusterLOD);
+		GDREGISTER_CLASS(ClusterLODPageFile);
+		page_file_loader.instantiate();
+		ResourceLoader::add_resource_format_loader(page_file_loader);
 	}
 #ifdef TOOLS_ENABLED
 	if (p_level == MODULE_INITIALIZATION_LEVEL_EDITOR) {
 		GDREGISTER_INTERNAL_CLASS(ClusterLODImportPlugin);
 		import_plugin.instantiate();
 		ResourceImporterScene::add_post_importer_plugin(import_plugin);
+		EditorNode::add_init_callback(_editor_init);
 	}
 #endif
 }
 
 void uninitialize_cluster_lod_module(ModuleInitializationLevel p_level) {
+	if (p_level == MODULE_INITIALIZATION_LEVEL_SCENE && page_file_loader.is_valid()) {
+		ResourceLoader::remove_resource_format_loader(page_file_loader);
+		page_file_loader.unref();
+	}
 #ifdef TOOLS_ENABLED
 	if (p_level == MODULE_INITIALIZATION_LEVEL_EDITOR && import_plugin.is_valid()) {
 		ResourceImporterScene::remove_post_importer_plugin(import_plugin);

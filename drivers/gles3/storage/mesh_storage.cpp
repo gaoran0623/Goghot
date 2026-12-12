@@ -35,6 +35,7 @@
 #include "drivers/gles3/storage/config.h"
 #include "drivers/gles3/storage/texture_storage.h"
 #include "drivers/gles3/storage/utilities.h"
+#include "servers/rendering/cluster_lod_pages.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -110,6 +111,21 @@ bool MeshStorage::mesh_needs_instance(RID p_mesh, bool p_has_skeleton) {
 void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
+
+	if (!p_surface.cluster_pages_path.is_empty()) {
+		// Paged surface (see ClusterLODPages): this renderer does not stream, so it is made whole.
+		RenderingServerTypes::SurfaceData sd = p_surface;
+		sd.cluster_pages_path = String();
+		Ref<ClusterLODPages> pages;
+		pages.instantiate();
+		Error err = pages->open_file(p_surface.cluster_pages_path);
+		if (err == OK) {
+			err = pages->rebuild(sd);
+		}
+		ERR_FAIL_COND_MSG(err != OK, vformat("Cannot read the cluster LOD pages of a mesh surface from '%s'.", p_surface.cluster_pages_path));
+		mesh_add_surface(p_mesh, sd);
+		return;
+	}
 
 	ERR_FAIL_COND(mesh->surface_count == RSE::MAX_MESH_SURFACES);
 
