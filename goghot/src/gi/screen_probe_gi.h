@@ -77,6 +77,11 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	float firefly_ratio = 4.0f;
 	// Probe radiance above this multiple of the 3x3 median is dropped (rare slivers of a very bright sky; 0 = off).
 	float firefly_clamp = 128.0f;
+	// Emissive light sampling (tier A): each probe also samples NEE_SAMPLES points on emissive triangles
+	// (picked by power) with shadow rays, combined with the probe rays by multiple importance sampling.
+	// Small bright emitters (bulbs, LED strips) then light the scene without blotches.
+	static constexpr int NEE_SAMPLES = 8;
+	bool emissive_sampling = true;
 	// Probe level ReSTIR (tier A; goghot/docs/restir_gi_design.md): temporal reuse of probe ray samples.
 	// restir_history caps a reservoir's history at this many frames' worth of candidates.
 	bool restir = false;
@@ -227,6 +232,7 @@ public:
 	GOGHOT_PROP(bool, directional_probes)
 	GOGHOT_PROP(float, firefly_ratio)
 	GOGHOT_PROP(float, firefly_clamp)
+	GOGHOT_PROP(bool, emissive_sampling)
 	GOGHOT_PROP(bool, restir)
 	GOGHOT_PROP(float, restir_history)
 	GOGHOT_PROP(bool, restir_spatial)

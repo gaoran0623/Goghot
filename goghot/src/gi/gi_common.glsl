@@ -55,8 +55,15 @@ layout(set = 0, binding = 0, std140) uniform Frame {
 	vec4 filter_params; // x: firefly_clamp (probe radiance above this x the 3x3 median is dropped, 0 = off),
 	// y: ReSTIR active (tier A), z: ReSTIR history cap (x candidates per reservoir per frame),
 	// w: ReSTIR spatial reuse active
+	ivec4 nee_params; // x: emissive light sampling active (tier A, emitters present), y: samples per probe
 }
 fr;
+
+// Emissive light samples of the probes, in the ray hit record buffer after the rays' records: 2 vec4 per
+// sample (rgb: radiance / pdf, MIS weighted, w 1 = valid; view-space direction).
+uint nee_record(uint probe, uint s) {
+	return (uint(fr.probe_grid.x * fr.probe_grid.y + fr.max_adaptive) * 32u + probe * uint(fr.nee_params.y) + s) * 2u;
+}
 
 // Sky radiance seen along world direction d: the SH sky when set (Panorama / Procedural skies), else
 // the uniform sky color. Low frequency on purpose: the sun is traced as a light, not as sky.

@@ -55,6 +55,8 @@ public:
 	// Uploads/rebuilds what changed. Returns true when there is something to trace against.
 	bool update_scene(const GISceneSnapshot &p_snap, bool p_deformed, Tier p_tier);
 	uint32_t light_count() const { return lights_used; }
+	// Emissive triangles for light sampling (gi_rt_raygen.glsl emissive_sample), tier A.
+	uint32_t emissive_count() const { return em_count; }
 
 	// Traces rays[] entries with w == 0 (see gi_rt_raygen.glsl). p_ray_count = probes * 32.
 	// p_mode 1 / 2: p_vis_rays only (VisRay, gi_common.glsl), result 0 / 1 or the fraction passed (glass);
@@ -181,6 +183,18 @@ private:
 	godot::RID geo_buffer, light_buffer;
 	uint32_t geo_capacity = 0, light_capacity = 0;
 	uint32_t lights_used = 0;
+	uint32_t geo_rows = 0; // rows in geo_buffer
+
+	// Emissive light sampling: world-space triangles of emissive surfaces with a power CDF (em_buffer:
+	// uvec4 header (count, total power bits), then 3 vec4 per triangle), and per geo row the light pdf
+	// per unit area (em_density_buffer, 0 = not sampled). Rebuilt with the rows, and when an emissive
+	// instance moves.
+	static constexpr uint32_t EM_MAX_TRIANGLES = 1u << 18;
+	godot::RID em_buffer, em_density_buffer;
+	uint32_t em_capacity = 0, em_density_capacity = 0, em_count = 0;
+	std::vector<uint32_t> em_instances; // snapshot instance indices with an emissive surface
+	uint64_t em_xform_hash = 0;
+	void _update_emissive(const GISceneSnapshot &p_snap, bool p_full);
 
 	void _free_geometry();
 	// Global vertex / index buffers as arenas: each mesh (and each deformed instance's private normal / uv

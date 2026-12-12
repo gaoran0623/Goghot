@@ -98,8 +98,9 @@ struct FrameUBO {
 	int32_t ao_grid[4];
 	float ao_params[4];
 	float filter_params[4];
+	int32_t nee_params[4];
 };
-static_assert(sizeof(FrameUBO) == 816, "Frame UBO layout");
+static_assert(sizeof(FrameUBO) == 832, "Frame UBO layout");
 
 void store(const Projection &p_m, float *r_out) {
 	for (int c = 0; c < 4; c++) {
@@ -301,7 +302,7 @@ void GoghotScreenProbeGI::_ensure_size(const Vector2i &p_size) {
 	probes = rd->storage_buffer_create(total_probes * 32);
 	rays = rd->storage_buffer_create(total_probes * 32 * 16);
 	ray_dirs = rd->storage_buffer_create(total_probes * 32 * 16);
-	ray_hits = rd->storage_buffer_create(total_probes * 32 * 32); // 2 vec4 per ray
+	ray_hits = rd->storage_buffer_create(total_probes * 32 * 32 + total_probes * NEE_SAMPLES * 32); // 2 vec4 per ray, then 2 per emissive light sample
 	for (int i = 0; i < 2; i++) {
 		reservoirs[i] = rd->storage_buffer_create(total_probes * 32 * 48); // RESTIR_R x Reservoir
 	}
@@ -551,6 +552,8 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	f.filter_params[2] = MAX(restir_history, 1.0f);
 	const bool restir_spatial_active = restir_spatial && f.filter_params[1] > 0.5f;
 	f.filter_params[3] = restir_spatial_active ? 1.0f : 0.0f;
+	f.nee_params[0] = (emissive_sampling && world_active && active_tier == TRACER_A && world.emissive_count() > 0) ? 1 : 0;
+	f.nee_params[1] = NEE_SAMPLES;
 	f.ao_grid[0] = ao_size.x;
 	f.ao_grid[1] = ao_size.y;
 	f.ao_grid[2] = ao_active ? 1 : 0;
@@ -956,6 +959,7 @@ void GoghotScreenProbeGI::_bind_methods() {
 	GOGHOT_BIND(Variant::BOOL, directional_probes, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::FLOAT, firefly_ratio, PROPERTY_HINT_RANGE, "0,32,0.1")
 	GOGHOT_BIND(Variant::FLOAT, firefly_clamp, PROPERTY_HINT_RANGE, "0,1024,1")
+	GOGHOT_BIND(Variant::BOOL, emissive_sampling, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::BOOL, restir, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::FLOAT, restir_history, PROPERTY_HINT_RANGE, "1,64,0.5")
 	GOGHOT_BIND(Variant::BOOL, restir_spatial, PROPERTY_HINT_NONE, "")

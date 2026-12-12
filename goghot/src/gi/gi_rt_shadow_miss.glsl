@@ -8,6 +8,7 @@ struct HitPayload { // gi_rt_common.glsl
 	float two_sided;
 	vec4 glass0;
 	vec4 glass1;
+	float light_pdf;
 };
 layout(location = 1) rayPayloadInEXT HitPayload shadow;
 void main() {

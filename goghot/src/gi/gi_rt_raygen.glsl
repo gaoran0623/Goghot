@@ -108,15 +108,90 @@ vec3 direct_light(vec3 p, vec3 n) {
 	return sum;
 }
 
-bool trace_hit(vec3 o, vec3 d) {
+bool trace_hit_range(vec3 o, vec3 d, float tmin, float tmax) {
 	hit.t = -1.0;
 	hit.two_sided = 0.0;
+	hit.light_pdf = 0.0;
 	hit.glass0 = vec4(1.0, 1.0, 1.0, 1e30);
 	hit.glass1 = vec4(1.0, 1.0, 1.0, 1e30);
-	traceRayEXT(tlas, gl_RayFlagsNoneEXT, 0xFF, 0, 1, 0, o, 0.0, d, 1e5, 0); // opacity comes from instance flags
+	traceRayEXT(tlas, gl_RayFlagsNoneEXT, 0xFF, 0, 1, 0, o, tmin, d, tmax, 0); // opacity comes from instance flags
 	float end = hit.t >= 0.0 ? hit.t : 1e31;
 	hit_glass = (hit.glass0.w < end ? hit.glass0.rgb : vec3(1.0)) * (hit.glass1.w < end ? hit.glass1.rgb : vec3(1.0));
 	return hit.t >= 0.0;
+}
+
+bool trace_hit(vec3 o, vec3 d) {
+	return trace_hit_range(o, d, 0.0, 1e5);
+}
+
+// Emissive light sampling (next event estimation) for the probes. A probe's few cosine rays rarely
+// find a small bright emitter (a bulb), so its light arrived as rare, huge samples: blotches no filter
+// removes. Each probe also takes nee_params.y samples on the emissive triangles (picked by power,
+// uniform on the triangle) with a shadow ray. Both strategies are combined with the balance heuristic;
+// the probe rays' pdf is taken as cos / PI (the guide's mixture is not known here; the weights only
+// have to sum to one). A probe ray that hits an emitter keeps the weight below of its emission.
+float mis_ray_weight(float cos_p, float light_pdf) {
+	float pb = float(fr.rays) * max(cos_p, 0.0) / PI;
+	float pl = float(fr.nee_params.y) * light_pdf;
+	return pb + pl > 0.0 ? pb / (pb + pl) : 1.0;
+}
+
+// One light sample of probe probe_index from o (normal nw, world); writes its record (gi_common.glsl
+// nee_record): radiance * MIS weight / pdf (0 when it found nothing) and the view-space direction.
+void emissive_sample(uint probe_index, uint s, vec3 o, vec3 nw) {
+	vec4 r0 = vec4(0.0);
+	vec4 r1 = vec4(0.0);
+	uint count = em_head.x;
+	if (count > 0u) {
+		uint seed = hash_u(probe_index * 9781u + s * 6271u) + uint(fr.frame) * 1103515245u;
+		float u = hash_f(seed);
+		uint lo = 0u;
+		uint hi = count - 1u;
+		while (lo < hi) { // first triangle whose CDF exceeds u
+			uint mid = (lo + hi) >> 1u;
+			if (em_tris[mid].p0.w > u) {
+				hi = mid;
+			} else {
+				lo = mid + 1u;
+			}
+		}
+		EmTri e = em_tris[lo];
+		float su = sqrt(hash_f(seed + 1u));
+		float v = hash_f(seed + 2u);
+		float b1 = su * (1.0 - v);
+		float b2 = su * v;
+		vec3 q = e.p0.xyz + e.e1.xyz * b1 + e.e2.xyz * b2;
+		vec3 ng = normalize(cross(e.e1.xyz, e.e2.xyz));
+		vec3 d = q - o;
+		float dist = length(d);
+		vec3 L = d / max(dist, 1e-6);
+		uint row = floatBitsToUint(e.e1.w);
+		uint tri = floatBitsToUint(e.e2.w);
+		Geo g = geos[row];
+		float cos_p = dot(nw, L);
+		float cos_l = dot(ng, -L);
+		if (g.albedo.w > 0.5) {
+			cos_l = abs(cos_l); // double sided emitter
+		}
+		if (cos_p > 0.0 && cos_l > 1e-4 && dist > 1e-4) {
+			vec2 bary = (tri & 0x80000000u) != 0u ? vec2(b2, b1) : vec2(b1, b2);
+			vec3 le = g.emission.rgb;
+			if (g.emission_texture != 0xFFFFFFFFu) {
+				vec3 et = textureLod(sampler2D(textures[nonuniformEXT(g.emission_texture)], texture_sampler), hit_uv(g, tri & 0x7FFFFFFFu, bary), 0.0).rgb;
+				le = g.emission_multiply != 0u ? g.emission.rgb * et : g.emission.rgb + et * g.emission_energy;
+			}
+			float pl = em_density[row] * dist * dist / cos_l;
+			if (pl > 0.0 && dot(le, vec3(1.0)) > 0.0) {
+				vec3 vis = trace_shadow(o, L, dist - max(1e-3, dist * 1e-3));
+				float w = 1.0 - mis_ray_weight(cos_p, pl);
+				r0 = vec4(le * vis * (w / pl), 1.0);
+			}
+		}
+		r1 = vec4(transpose(mat3(fr.view_to_world)) * L, 0.0);
+	}
+	uint rec = nee_record(probe_index, s);
+	ray_hits[rec] = r0;
+	ray_hits[rec + 1u] = r1;
 }
 
 // Thin double sided surfaces (leaves, grass cards, curtains) let part of the light that reaches their
@@ -250,12 +325,36 @@ void main() {
 	uint probe_index = ray_index / 32u;
 	uint lane = ray_index % 32u;
 	uint total = uint(fr.probe_grid.x * fr.probe_grid.y) + min(counter[0], uint(fr.max_adaptive));
-	if (probe_index >= total || rays[ray_index].w != 0.0) {
-		return; // no ray, or already resolved by the screen trace
+	if (probe_index >= total) {
+		return;
 	}
 	Probe pr = probes[probe_index];
 	mat3 v2w = mat3(fr.view_to_world);
 	vec3 origin = (fr.view_to_world * vec4(probe_ray_origin(pr), 1.0)).xyz;
+	vec3 nw = normalize(v2w * pr.normal.xyz);
+	bool nee = fr.nee_params.x != 0 && pr.pos.w > 0.5;
+	if (nee && lane < uint(fr.nee_params.y)) {
+		emissive_sample(probe_index, lane, origin, nw);
+	}
+	vec4 resolved = rays[ray_index];
+	if (resolved.w != 0.0) {
+		// No ray, or resolved by the screen trace. A screen hit on an emitter carries all of its emission
+		// (previous frame color): find the surface there (a short ray around the hit distance) and remove
+		// the share the light samples account for.
+		if (nee && resolved.w > 0.0) {
+			vec4 h0 = ray_hits[ray_index * 2u];
+			if (h0.w > 0.5 && h0.w < 1.5) {
+				vec3 sdir = normalize(v2w * ray_dirs[ray_index].xyz);
+				float th = distance(origin, h0.xyz);
+				float slack = max(0.05, th * 0.03);
+				if (trace_hit_range(origin, sdir, max(th - slack, 0.0), th + slack) && hit.backface < 0.5 && hit.light_pdf > 0.0) {
+					float wl = 1.0 - mis_ray_weight(dot(nw, sdir), hit.light_pdf);
+					rays[ray_index] = vec4(max(resolved.rgb - hit.emission * wl, vec3(0.0)), resolved.w);
+				}
+			}
+		}
+		return;
+	}
 	vec3 dir = normalize(v2w * ray_dirs[ray_index].xyz);
 
 	vec3 radiance = sky_radiance(dir);
@@ -275,6 +374,9 @@ void main() {
 			hit1 = vec4(n, 0.0);
 			vec3 albedo = hit.albedo;
 			vec3 emission = hit.emission;
+			if (nee) {
+				emission *= mis_ray_weight(dot(nw, dir), hit.light_pdf);
+			}
 			vec3 direct = surface_direct(p, n, hit.two_sided);
 
 			// Indirect at p: one cosine bounce ray. Its hit radiance is computed with fresh direct light
