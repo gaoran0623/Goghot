@@ -102,6 +102,9 @@ const EXPOSURE_PROPS := [
 	["hl_key", PROPERTY_HINT_RANGE, "0.01,2,0.01"],
 	["hl_low_percentile", PROPERTY_HINT_RANGE, "0,1,0.01"],
 	["hl_high_percentile", PROPERTY_HINT_RANGE, "0,1,0.01"],
+	["local_highlight_contrast", PROPERTY_HINT_RANGE, "0,1,0.01"],
+	["local_shadow_contrast", PROPERTY_HINT_RANGE, "0,1,0.01"],
+	["local_blurred_blend", PROPERTY_HINT_RANGE, "0,1,0.01"],
 ]
 
 

@@ -38,7 +38,7 @@ var exposure_mode := "fixed"
 var inject_effect: CompositorEffect
 var exposure_effect: CompositorEffect
 var gi_effect: CompositorEffect
-var gi_params := {} # property overrides for the GI effect (bench experiments only)
+var gi_params := {} # property overrides for the GI effect (bench experiments only); "exposure.<name>": exposure effect
 
 
 func _v3(a: Array) -> Vector3:
@@ -313,7 +313,8 @@ func _build(root: Node3D) -> void:
 		gi_effect = ClassDB.instantiate("GoghotScreenProbeGI")
 		gi_effect.world_tracing = gi_mode == "rt"
 		for k in gi_params:
-			gi_effect.set(k, gi_params[k])
+			if not k.begins_with("exposure."):
+				gi_effect.set(k, gi_params[k])
 		effects.append(gi_effect)
 		effects.append(gi_effect.create_color_capture())
 		if gi_mode == "rt":
@@ -325,6 +326,8 @@ func _build(root: Node3D) -> void:
 		var node: Node = ClassDB.instantiate("PotatoEaterGI")
 		var node_props := node.get_property_list().map(func(p): return p.name)
 		for k in gi_params: # node properties (quality, tracer, ...), else properties of its GoghotScreenProbeGI
+			if k.begins_with("exposure."):
+				continue
 			if k in node_props:
 				node.set(k, gi_params[k])
 			else:
@@ -366,6 +369,9 @@ func _build(root: Node3D) -> void:
 		else:
 			exposure_effect = load("res://proto/histogram_exposure.gd").new() # GDScript prototype
 		exposure_effect.fixed_dt = 1.0 / 60.0 # deterministic adaptation per captured frame
+		for k in gi_params:
+			if k.begins_with("exposure."):
+				exposure_effect.set(k.substr(9), gi_params[k])
 		effects.append(exposure_effect)
 	elif exposure_mode != "fixed":
 		push_error("unknown exposure mode " + exposure_mode)

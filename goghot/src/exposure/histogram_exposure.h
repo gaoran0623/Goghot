@@ -11,7 +11,9 @@ namespace goghot {
 // Histogram auto exposure as a POST_TRANSPARENT CompositorEffect, GPU only (no readback, no frame latency):
 //   1. histogram of log2 luminance (one pixel per METER_STRIDE^2 block, center weighted, black ignored)
 //   2. percentile-trimmed mean -> target EV, temporal adaptation, state kept on the GPU
-//   3. scale the HDR color buffer in place
+//   3. scale the HDR color buffer in place, with local exposure (UE PostProcessLocalExposure): a bilateral
+//      grid of log2 luminance gives each pixel a local base luminance; its contrast around middle grey is
+//      scaled (shadows lifted, highlights lowered, like the eye adapting locally), detail is kept
 // Defaults are scene independent on purpose (no per-scene tuning).
 // Behaviour must match goghot/testbench/proto/histogram_exposure.gd (the bench checks they agree).
 class GoghotHistogramExposure : public godot::CompositorEffect {
@@ -22,6 +24,8 @@ public:
 	static constexpr float MIN_LOG2 = -24.0f; // physical light units: dark interiors sit far below 2^-14 before exposure
 	static constexpr float MAX_LOG2 = 8.0f;
 	static constexpr int METER_STRIDE = 4;
+	static constexpr int LE_TILE = 32; // must match exposure_common.glsl
+	static constexpr int LE_SLICES = 16;
 
 private:
 	float low_percentile = 0.6f;
@@ -49,12 +53,19 @@ private:
 	float center_sigma = 0.25f;
 	float fixed_dt = 0.0f;
 	bool snap = false;
+	// Local exposure (UE defaults): 1 = off. Below 1 compresses the local base luminance toward middle grey.
+	float local_highlight_contrast = 0.8f;
+	float local_shadow_contrast = 0.8f;
+	float local_blurred_blend = 0.6f; // base: 0 = bilateral grid (edge aware), 1 = wide blur
 
 	godot::RenderingDevice *rd = nullptr;
-	godot::RID shaders[3];
-	godot::RID pipelines[3];
+	godot::RID shaders[5];
+	godot::RID pipelines[5];
 	godot::RID hist_buffer;
 	godot::RID state_buffer;
+	godot::RID le_buffers[4]; // grid, blurred grid, tile means, blurred tile means
+	godot::Vector2i le_grid_size;
+	void _ensure_local_exposure(const godot::Vector2i &p_size);
 	uint64_t last_usec = 0;
 	bool ready = false;
 	// Meter before transparent objects (Label3D, particles, glass) are drawn, apply after them
@@ -101,6 +112,9 @@ public:
 	GOGHOT_PROP(float, center_sigma)
 	GOGHOT_PROP(float, fixed_dt)
 	GOGHOT_PROP(bool, snap)
+	GOGHOT_PROP(float, local_highlight_contrast)
+	GOGHOT_PROP(float, local_shadow_contrast)
+	GOGHOT_PROP(float, local_blurred_blend)
 #undef GOGHOT_PROP
 
 	float get_current_ev() const { return current_ev.load(); }
