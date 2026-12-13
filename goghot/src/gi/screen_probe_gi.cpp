@@ -490,10 +490,12 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	f.cache_cell_scale = cache_cell_scale;
 	f.cache_max_frames = float(MAX(active_tier == TRACER_B ? voxel_cache_max_frames : cache_max_frames, 1));
 
-	// Fog GI volume: centered on the camera, snapped to whole voxels, half size = fog length.
-	const bool fog_active = world_active && fog_gi && scene->fog_enabled && scene->fog_length > 0.0f;
+	// GI volume (fog and transparent surfaces): centered on the camera, snapped to whole voxels, half size =
+	// fog length with volumetric fog, else gi_volume_extent.
+	const float gi_extent = (scene->fog_enabled && scene->fog_length > 0.0f) ? scene->fog_length : gi_volume_extent;
+	const bool fog_active = world_active && fog_gi && gi_extent > 0.0f;
 	const int fog_n = CLAMP(fog_resolution, 8, 128) & ~1;
-	const int fog_rpv = CLAMP(fog_rays_per_voxel, 1, 64);
+	const int fog_rpv = CLAMP(fog_rays_per_voxel, 2, 64) & ~1; // even: half up, half down
 	Vector3i fog_shift;
 	if (fog_active) {
 		if (fog_res_alloc != fog_n) {
@@ -505,7 +507,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 			tf->set_format(RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
 			tf->set_width(fog_n);
 			tf->set_height(fog_n);
-			tf->set_depth(fog_n);
+			tf->set_depth(fog_n * 2); // all directions, then upper hemisphere
 			tf->set_usage_bits(RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
 			Ref<RDTextureView> tv;
 			tv.instantiate();
@@ -515,7 +517,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 			fog_res_alloc = fog_n;
 			fog_has_history = false;
 		}
-		const float voxel = 2.0f * scene->fog_length / float(fog_n);
+		const float voxel = 2.0f * gi_extent / float(fog_n);
 		const Vector3 cp = cam.origin / voxel;
 		const Vector3i cell(int(Math::floor(cp.x)), int(Math::floor(cp.y)), int(Math::floor(cp.z)));
 		fog_shift = fog_has_history ? cell - fog_center_cell : Vector3i();
@@ -770,16 +772,17 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	}
 	rd->compute_list_end();
 	if (fog_active) {
-		rd->texture_copy(fog_volume, fog_history, Vector3(), Vector3(), Vector3(fog_n, fog_n, fog_n), 0, 0, 0, 0);
+		rd->texture_copy(fog_volume, fog_history, Vector3(), Vector3(), Vector3(fog_n, fog_n, fog_n * 2), 0, 0, 0, 0);
 		fog_has_history = true;
 		const RID env = p_render_data->get_environment();
-		if (env != fog_env_bound || scene->fog_length != fog_extent_bound) {
+		const float gi_extent = (scene->fog_enabled && scene->fog_length > 0.0f) ? scene->fog_length : gi_volume_extent;
+		if (env != fog_env_bound || gi_extent != fog_extent_bound) {
 			if (fog_env_bound.is_valid() && env != fog_env_bound) {
 				RenderingServer::get_singleton()->environment_set_volumetric_fog_gi_volume(fog_env_bound, RID(), 0.0f);
 			}
-			RenderingServer::get_singleton()->environment_set_volumetric_fog_gi_volume(env, fog_volume, scene->fog_length);
+			RenderingServer::get_singleton()->environment_set_volumetric_fog_gi_volume(env, fog_volume, gi_extent);
 			fog_env_bound = env;
-			fog_extent_bound = scene->fog_length;
+			fog_extent_bound = gi_extent;
 		}
 	}
 	rd->capture_timestamp("goghot_cache_resolve");
@@ -981,6 +984,7 @@ void GoghotScreenProbeGI::_bind_methods() {
 	GOGHOT_BIND(Variant::BOOL, fog_gi, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::INT, fog_resolution, PROPERTY_HINT_RANGE, "8,128,2")
 	GOGHOT_BIND(Variant::INT, fog_rays_per_voxel, PROPERTY_HINT_RANGE, "1,64,1")
+	GOGHOT_BIND(Variant::FLOAT, gi_volume_extent, PROPERTY_HINT_RANGE, "0,512,1,suffix:m")
 	GOGHOT_BIND(Variant::INT, fog_max_frames, PROPERTY_HINT_RANGE, "1,256,1")
 	GOGHOT_BIND(Variant::BOOL, reflections, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::BOOL, deformed_geometry, PROPERTY_HINT_NONE, "")

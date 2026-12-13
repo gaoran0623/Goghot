@@ -108,8 +108,12 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	float cache_cell_scale = 0.02f;
 	int cache_max_frames = 1; // response (2026-11-19, 16 scenes): 1 follows light / scene changes fastest (dynamic ghost 0.108 -> 0.073 vs 4) at equal flicker; the cache is then a per-frame spatial average, multi-bounce still advances a bounce per frame
 	int cache_mature_frames = 8;
-	bool fog_gi = true; // feed volumetric fog (engine patch 3) when the environment has it enabled
+	// GI volume (engine patch 3): feeds volumetric fog and the indirect light of transparent surfaces (the
+	// screen GI buffers hold the GI of the opaque surface behind them). Half size = the fog length with
+	// volumetric fog, else gi_volume_extent.
+	bool fog_gi = true;
 	int fog_resolution = 32;
+	float gi_volume_extent = 32.0f;
 	int fog_rays_per_voxel = 4;
 	int fog_max_frames = 32;
 	bool reflections = true;
@@ -253,6 +257,7 @@ public:
 	GOGHOT_PROP(int, cache_mature_frames)
 	GOGHOT_PROP(bool, fog_gi)
 	GOGHOT_PROP(int, fog_resolution)
+	GOGHOT_PROP(float, gi_volume_extent)
 	GOGHOT_PROP(int, fog_rays_per_voxel)
 	GOGHOT_PROP(int, fog_max_frames)
 	GOGHOT_PROP(bool, reflections)

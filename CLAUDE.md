@@ -17,7 +17,7 @@
 - **引擎补丁清单**（每项独立 commit，便于 rebase 上游；总量不设上限；2026-11-28 起新增条目无需事先询问）：
   1. scene shader 可读取外部间接光/环境光贴图，替换 ambient 项（StandardMaterial3D 直接可用）
   2. 暴露 mesh 与蒙皮结果的 GPU 顶点缓冲 RID（用于 BLAS）
-  3. 体积雾可采样外部 GI 缓存
+  3. 体积雾可采样外部 GI 缓存（以相机为中心的 GI 体积，n×n×2n：前半全方向平均入射光，后半上半球平均；`environment_set_volumetric_fog_gi_volume`）
   4. 修 Vulkan 驱动光追 bug：TLAS 实例引用 BLAS 时用加速结构自身的 device address（vkGetAccelerationStructureDeviceAddressKHR），而非其缓冲地址（2026-11-20 用户同意）
   5. GI 场景数据直通：引擎每帧把场景实例数据（变换、mesh、材质、蒙皮缓冲、变动版本号）打包给 GI，TLAS 可直接从打包缓冲构建（取代扩展侧遍历 SceneTree 收集与逐实例对象调用；2026-11-20 用户同意）
   6. 内置自动曝光：亮度缩减时 NaN/Inf/负值像素按黑色计、损坏的历史亮度自动恢复（2026-11-20 用户同意）
@@ -38,6 +38,7 @@
   21. 渲染图：缓冲从一种读用途换到另一种读用途时，屏障源访问不带读位（原来带顶点属性读等位而源阶段没有对应阶段，Vulkan 验证报错；上游问题，2026-12-05）
   22. cluster LOD 按页流式加载（`mesh_storage_cluster_stream.cpp`、`cluster_lod_cut.glsl`、Forward+）：≥4 MB 的静态 cluster LOD 表面加载时把 DAG 组打包成页（每页自带顶点，≤3072 顶点 / 4096 三角形），表面的顶点/属性/cluster 索引缓冲换成页池；根和最粗约 1/64 常驻；选切面时 cluster 所在页未驻留就跳过、更细的组未驻留就继续画自己并请求那一页；请求异步读回，从粗到细装入（每帧上限），池在全局预算内倍增，满了淘汰最久没用且无已驻留子页的页；约 10 秒没画的表面收回到常驻页；表面的 Godot LOD 换成常驻页内的切面（最细一级 + 误差逐级加倍的更粗级），远处实例直接画它、不跑切面 compute；实例的切面缓冲用到时才建、约 2 秒没用就释放；运行时设置的表面按页留在内存（导入的表面在磁盘，见补丁 23），`mesh_get_surface` 按页重建原数据；只在 Forward+ 流；被 MultiMesh / 粒子用到的网格改回整块常驻（它们不画 cluster）；项目设置 `rendering/mesh_lod/cluster_lod/streaming`（默认开）、`streaming_budget_mb`（默认 1024）（虚拟几何流式 S1；2026-12-12）
   23. cluster LOD 磁盘按页读取（`servers/rendering/cluster_lod_pages.*`、`modules/cluster_lod`、ArrayMesh、各渲染器 mesh storage）：导入时 ≥4 MB 可流的 cluster LOD 表面写页文件 `.godot/imported/cluster_pages/<md5>.clpages`，ArrayMesh 只存元数据 + 对页文件的外部资源引用（`ClusterLODPageFile`），导出插件一并打包；Forward+ 流式时只同步读常驻页，其余页由 IO 线程按需读，内存里不留整块数据；Mobile/Compatibility、`mesh_get_surface`、MultiMesh/粒子用到时从页文件重建整块数据（虚拟几何流式 S2；2026-12-12）
+  24. 透明物体的间接光：开了外部 GI 时透明表面不读屏幕 GI 缓冲（那是它身后不透明表面的 GI），改为按自身位置从补丁 3 的 GI 体积取（按世界法线高度在上半球/下半球间混合），天空反射按体积亮度/天空环境光比例压暗（`render_forward_clustered.cpp`、`scene_forward_clustered*.glsl`；2026-12-14）
 - **主体全部放在 GDExtension**（仓库根目录 `goghot/`）：探针、追踪、缓存、降噪、曝光。
 - 编辑器工具是 GDScript 插件 `goghot/plugin/`（装到项目的 `addons/goghot/`，和 GDExtension 同目录）：检查器里"Bake Impostor"按钮一键烘焙八面体 impostor（远景植被 LOD，不属于 GI；2026-11-28 用户要求）；模型导入面板勾 goghot/impostor 即导入时自动烘焙（模型旁的 `<模型>_impostor/` 文件夹是开关，编辑器启动时补导入）；卡片为轮廓条带（2026-11-29）
 - commit 前缀：引擎补丁用 `[engine]`，扩展用 `[goghot]`，二者不混在同一个 commit。
@@ -59,7 +60,8 @@
   - B：无 RT 显卡时用体素/HDDA 追踪（参考 HDDAGI, godotengine/godot#119869）
   - C：低端回退 SSIL + SSAO + 稀疏探针
 - 探针级 ReSTIR（可选，A 档，默认关）：每个屏幕探针存 reservoir，时间/空间重用找到过的亮光路（小窗、缝隙、小发光体）；设计见 `goghot/docs/restir_gi_design.md`，分步实施、逐步验收（2026-11-28 用户同意，先做步骤 0–1）
-- 世界空间辐射缓存：空间哈希缓存（SHaRC 思路），camera-centered clipmap；负责多次反弹、屏幕外自发光、远距离降噪；半透明与体积雾直接采样它
+- 世界空间辐射缓存：空间哈希缓存（SHaRC 思路），camera-centered clipmap；负责多次反弹、屏幕外自发光、远距离降噪
+- GI 体积（仿 Lumen Translucency Lighting Volume）：以相机为中心、32³、半边长 = 体积雾长度（无雾时 `gi_volume_extent` 32 m），每格一半光线朝上一半朝下，存全方向和上半球平均入射光；体积雾和透明物体（补丁 24）采样它（2026-12-14）
 - 命中材质：自动从材质贴图生成低分辨率 albedo/emissive 表，按实例索引；读不出 albedo 的 ShaderMaterial 用"材质采集"：引擎自己的无光照渲染把材质拍一次取平均色（2026-11-28）；读屏幕纹理的 shader（水、折射玻璃）对 GI 光线大部分透明；半透明（alpha 混合）材质 GI 光线和阴影光线都穿过、按颜色滤光（透明部分原样通过、有色部分乘 albedo），彩色玻璃给室内投彩色间接光（2026-11-30）
 - 地形：Terrain3D（插件，自己走 RenderingServer 画）由 GI 直接读高度数据，每个区域生成一块 1 m 网格 + 烘焙底色贴图；光线不命中其背面（远处 LOD 画的地面比数据低，探针会在 GI 地形下面）（2026-11-28）
 - 反射：粗糙复用探针；光滑 SSR → 追踪回退
