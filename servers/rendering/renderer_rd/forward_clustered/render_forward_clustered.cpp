@@ -1430,7 +1430,9 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 				if (force_alpha || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
 					surf->color_pass_inclusion_mask = COLOR_PASS_FLAG_TRANSPARENT;
 					render_list[RENDER_LIST_ALPHA].add_element(surf);
-					if (uses_gi) {
+					// The GI buffers hold the GI of the opaque surface behind this one, so transparent
+					// surfaces must not read them: forward GI keeps them on their own GI or the sky.
+					if (uses_gi || p_using_opaque_gi) {
 						surf->sort.uses_forward_gi = 1;
 					}
 				} else if (!deferred && p_using_motion_pass && (uses_motion || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_MOTION_VECTOR))) {
