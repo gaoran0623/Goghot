@@ -2512,6 +2512,30 @@ void fragment_shader(in SceneData scene_data) {
 		ambient_light = amb_accum.rgb;
 	}
 
+	if (sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_GI_BUFFERS) && implementation_data.gi_volume_half_extent > 0.0) {
+		// Transparent surface with external GI (the GI buffers hold the GI of the opaque surface behind it):
+		// indirect light from the GI volume at its own position, nudged along the normal by half a cell.
+		// The volume is n x n x 2n: z < n mean over all directions, z >= n over the upper hemisphere; the
+		// lower hemisphere is 2 * mean - upper, blended by the world normal's height.
+		// Specular keeps the sky reflection, darkened like the ambient (indoors the sky is not visible).
+		float gi_half = implementation_data.gi_volume_half_extent;
+		float gi_n = float(textureSize(sampler3D(gi_volume_texture, SAMPLER_LINEAR_CLAMP), 0).z) * 0.5;
+		vec3 gi_world_n = mat3(inv_view_matrix) * indirect_normal;
+		vec3 gi_offset = mat3(inv_view_matrix) * vertex + gi_world_n * (gi_half / gi_n);
+		vec3 gi_uvw = gi_offset / (2.0 * gi_half) + 0.5;
+		if (all(greaterThanEqual(gi_uvw, vec3(0.0))) && all(lessThanEqual(gi_uvw, vec3(1.0)))) {
+			gi_uvw.z = clamp(gi_uvw.z * 0.5, 0.25 / gi_n, 0.5 - 0.25 / gi_n);
+			vec3 gi_mean = textureLod(sampler3D(gi_volume_texture, SAMPLER_LINEAR_CLAMP), gi_uvw, 0.0).rgb;
+			vec3 gi_up = textureLod(sampler3D(gi_volume_texture, SAMPLER_LINEAR_CLAMP), gi_uvw + vec3(0.0, 0.0, 0.5), 0.0).rgb;
+			vec3 gi_amb = max(gi_mean + (gi_up - gi_mean) * clamp(gi_world_n.y, -1.0, 1.0), vec3(0.0));
+			const vec3 lum_w = vec3(0.2126, 0.7152, 0.0722);
+			float sky_lum = dot(ambient_light, lum_w);
+			float occ = sky_lum > 1e-6 ? clamp(dot(gi_amb, lum_w) / sky_lum, 0.0, 1.0) : 1.0;
+			indirect_specular_light *= occ;
+			ambient_light = gi_amb;
+		}
+	}
+
 	if (!sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_GI_BUFFERS)) { //use GI buffers
 
 		vec2 coord;

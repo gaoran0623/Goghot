@@ -409,7 +409,7 @@ private:
 			uint32_t ss_effects_flags;
 			float ssao_light_affect;
 			float ssao_ao_affect;
-			uint32_t pad1;
+			float gi_volume_half_extent; // external GI volume (environment_set_volumetric_fog_gi_volume), 0 = none
 
 			float sdf_to_bounds[16];
 

@@ -339,7 +339,7 @@ struct ImplementationData {
 	uint ss_effects_flags;
 	float ssao_light_affect;
 	float ssao_ao_affect;
-	uint pad1;
+	float gi_volume_half_extent; // external GI volume (Goghot), 0 = none
 
 	mat4 sdf_to_bounds;
 
@@ -483,6 +483,9 @@ layout(set = 1, binding = 32, std140) uniform VoxelGIs {
 voxel_gi_instances;
 
 layout(set = 1, binding = 33) uniform texture3D volumetric_fog_texture;
+// External GI volume (environment_set_volumetric_fog_gi_volume): mean incident radiance in a world-aligned,
+// camera-centered cube of half size implementation_data.gi_volume_half_extent.
+layout(set = 1, binding = 39) uniform texture3D gi_volume_texture;
 
 #ifdef USE_MULTIVIEW
 layout(set = 1, binding = 34) uniform texture2DArray ssil_buffer;

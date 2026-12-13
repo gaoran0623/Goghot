@@ -815,6 +815,15 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		}
 	}
 
+	// External GI volume (Goghot): transparent surfaces take their indirect light from it (scene shader).
+	scene_state.ubo.gi_volume_half_extent = 0.0f;
+	if (p_render_data->reflection_probe.is_null() && is_environment(p_render_data->environment)) {
+		RID gi_volume = environment_get_volumetric_fog_gi_volume(p_render_data->environment);
+		if (gi_volume.is_valid() && RD::get_singleton()->texture_is_valid(gi_volume)) {
+			scene_state.ubo.gi_volume_half_extent = environment_get_volumetric_fog_gi_volume_half_extent(p_render_data->environment);
+		}
+	}
+
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
 		scene_state.ubo.ss_effects_flags = 0;
 	} else if (p_render_data->reflection_probe.is_null() && is_environment(p_render_data->environment)) {
@@ -4575,6 +4584,21 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 
 		RID texture = sscs.is_valid() ? sscs : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
 		u.append_id(texture);
+		uniforms.push_back(u);
+	}
+	{
+		// External GI volume (Goghot): indirect light of transparent surfaces.
+		RD::Uniform u;
+		u.binding = 39;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		RID gi_volume;
+		if (p_render_data && p_render_data->reflection_probe.is_null() && is_environment(p_render_data->environment)) {
+			gi_volume = environment_get_volumetric_fog_gi_volume(p_render_data->environment);
+			if (gi_volume.is_valid() && !RD::get_singleton()->texture_is_valid(gi_volume)) {
+				gi_volume = RID();
+			}
+		}
+		u.append_id(gi_volume.is_valid() ? gi_volume : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK));
 		uniforms.push_back(u);
 	}
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
