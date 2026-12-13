@@ -584,7 +584,10 @@ void GoghotGIScene::_update_units() {
 	physical_units = bool(ProjectSettings::get_singleton()->get_setting("rendering/lights_and_shadows/use_physical_light_units", false));
 	Ref<CameraAttributes> ca;
 	if (Viewport *vp = get_viewport()) {
-		if (Camera3D *cam = vp->get_camera_3d()) {
+		// The camera that renders the view: in the editor that is the editor camera (no attributes of its own,
+		// the world's are used), not a camera of the edited scene marked current (e.g. a player camera).
+		Camera3D *cam = Engine::get_singleton()->is_editor_hint() ? nullptr : vp->get_camera_3d();
+		if (cam != nullptr) {
 			ca = cam->get_attributes();
 		}
 		if (ca.is_null() && vp->find_world_3d().is_valid()) {

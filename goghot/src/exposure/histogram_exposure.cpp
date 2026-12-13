@@ -5,6 +5,7 @@
 #include <godot_cpp/classes/rd_uniform.hpp>
 #include <godot_cpp/classes/render_data.hpp>
 #include <godot_cpp/classes/render_scene_buffers_rd.hpp>
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/uniform_set_cache_rd.hpp>
@@ -54,17 +55,28 @@ void GoghotHistogramExposure::_create_resources() {
 		pipelines[i] = rd->compute_pipeline_create(shaders[i]);
 	}
 	hist_buffer = rd->storage_buffer_create(BINS * 4);
-	PackedFloat32Array state;
-	state.resize(4);
-	state.fill(0.0f);
-	state_buffer = rd->storage_buffer_create(16, state.to_byte_array());
 	le_grid_size = Vector2i();
 	_ensure_local_exposure(Vector2i(1, 1));
 	ready = true;
 }
 
+GoghotHistogramExposure::ViewState &GoghotHistogramExposure::_view_state(uint64_t p_id) {
+	auto it = views.find(p_id);
+	if (it != views.end()) {
+		return it->second;
+	}
+	ViewState &v = views[p_id];
+	PackedFloat32Array state;
+	state.resize(4);
+	state.fill(0.0f);
+	v.buffer = rd->storage_buffer_create(16, state.to_byte_array());
+	return v;
+}
+
 void GoghotHistogramExposure::_ensure_local_exposure(const Vector2i &p_size) {
-	const Vector2i gs = (p_size + Vector2i(LE_TILE - 1, LE_TILE - 1)) / LE_TILE;
+	// Grow only: views of different sizes share the grid (their passes run one after another).
+	const Vector2i need = (p_size + Vector2i(LE_TILE - 1, LE_TILE - 1)) / LE_TILE;
+	const Vector2i gs = Vector2i(MAX(need.x, le_grid_size.x), MAX(need.y, le_grid_size.y));
 	if (gs == le_grid_size && le_buffers[0].is_valid()) {
 		return;
 	}
@@ -93,7 +105,13 @@ void GoghotHistogramExposure::_free_resources() {
 		shaders[i] = RID();
 		pipelines[i] = RID();
 	}
-	for (RID *b : { &hist_buffer, &state_buffer, &le_buffers[0], &le_buffers[1], &le_buffers[2], &le_buffers[3] }) {
+	for (auto &kv : views) {
+		if (kv.second.buffer.is_valid()) {
+			rd->free_rid(kv.second.buffer);
+		}
+	}
+	views.clear();
+	for (RID *b : { &hist_buffer, &le_buffers[0], &le_buffers[1], &le_buffers[2], &le_buffers[3] }) {
 		if (b->is_valid()) {
 			rd->free_rid(*b);
 		}
@@ -103,7 +121,7 @@ void GoghotHistogramExposure::_free_resources() {
 	rd = nullptr;
 }
 
-PackedByteArray GoghotHistogramExposure::_push_constants(const Vector2i &p_size, float p_dt) const {
+PackedByteArray GoghotHistogramExposure::_push_constants(const Vector2i &p_size, float p_dt, bool p_snap) const {
 	// Layout must match Params in exposure_common.glsl (112 bytes).
 	struct {
 		int32_t size[2];
@@ -115,7 +133,7 @@ PackedByteArray GoghotHistogramExposure::_push_constants(const Vector2i &p_size,
 	} pc = {
 		{ p_size.x, p_size.y },
 		MIN_LOG2, MAX_LOG2, low_percentile, high_percentile, key, compensation_ev, min_ev, max_ev,
-		speed_up, speed_down, p_dt, center_weight, center_sigma, snap ? 1.0f : 0.0f,
+		speed_up, speed_down, p_dt, center_weight, center_sigma, p_snap ? 1.0f : 0.0f,
 		METER_STRIDE, adaptation, exposure_normalization, eye_adaptation, chiaro_start, chiaro_full, hl_low_percentile, hl_high_percentile, hl_key, local_highlight_contrast, local_shadow_contrast, local_blurred_blend
 	};
 	static_assert(sizeof(pc) == 112, "push constant layout");
@@ -139,16 +157,20 @@ void GoghotHistogramExposure::_render_callback(int32_t p_effect_callback_type, R
 		return;
 	}
 	const Vector2i size = rb->get_internal_size();
+	ViewState &view = _view_state(rb->get_instance_id());
+	view.last_use = frame_counter;
+	view.area = int64_t(size.x) * size.y;
 	float dt = fixed_dt;
 	if (meter_pass) {
 		const uint64_t now = Time::get_singleton()->get_ticks_usec();
 		if (dt <= 0.0f) {
-			dt = last_usec > 0 ? CLAMP(float(now - last_usec) / 1e6f, 0.0f, 0.25f) : 0.0f;
+			dt = view.last_usec > 0 ? CLAMP(float(now - view.last_usec) / 1e6f, 0.0f, 0.25f) : 0.0f;
 		}
-		last_usec = now;
+		view.last_usec = now;
 	}
-
-	PackedByteArray pc = _push_constants(size, dt);
+	// Editor: instant adaptation (it redraws only on changes, a smooth adaptation would stop halfway).
+	const bool editor = Engine::get_singleton()->is_editor_hint();
+	PackedByteArray pc = _push_constants(size, dt, snap || editor);
 	if (meter_pass) {
 		snap = false;
 	}
@@ -158,7 +180,7 @@ void GoghotHistogramExposure::_render_callback(int32_t p_effect_callback_type, R
 		_ensure_local_exposure(size);
 	}
 	Ref<RDUniform> u_hist = make_uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 1, hist_buffer);
-	Ref<RDUniform> u_state = make_uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 2, state_buffer);
+	Ref<RDUniform> u_state = make_uniform(RenderingDevice::UNIFORM_TYPE_STORAGE_BUFFER, 2, view.buffer);
 	auto uset = [&](int p_pass, const RID &p_color) {
 		TypedArray<RDUniform> us;
 		if (p_color.is_valid()) {
@@ -220,8 +242,26 @@ void GoghotHistogramExposure::_render_callback(int32_t p_effect_callback_type, R
 	rd->compute_list_end();
 	rd->capture_timestamp("goghot_exposure_end");
 
-	if (apply_pass && (++frame_counter & 7u) == 0u && !readback_pending.exchange(true)) {
-		rd->buffer_get_data_async(state_buffer, callable_mp(this, &GoghotHistogramExposure::_on_state_read), 0, 12);
+	if (apply_pass) {
+		frame_counter++;
+		// Drop views not drawn for a while; read back the largest view still drawn.
+		RID largest;
+		int64_t largest_area = -1;
+		for (auto it = views.begin(); it != views.end();) {
+			if (frame_counter - it->second.last_use > 600u) {
+				rd->free_rid(it->second.buffer);
+				it = views.erase(it);
+				continue;
+			}
+			if (frame_counter - it->second.last_use < 8u && it->second.area > largest_area) {
+				largest_area = it->second.area;
+				largest = it->second.buffer;
+			}
+			++it;
+		}
+		if ((frame_counter & 7u) == 0u && largest.is_valid() && !readback_pending.exchange(true)) {
+			rd->buffer_get_data_async(largest, callable_mp(this, &GoghotHistogramExposure::_on_state_read), 0, 12);
+		}
 	}
 }
 

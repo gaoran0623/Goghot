@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <unordered_map>
 
 #include <godot_cpp/classes/compositor_effect.hpp>
 #include <godot_cpp/classes/render_data.hpp>
@@ -9,6 +10,8 @@
 namespace goghot {
 
 // Histogram auto exposure as a POST_TRANSPARENT CompositorEffect, GPU only (no readback, no frame latency):
+// Like UE's eye adaptation, every view (viewport) adapts on its own (state per render buffers), and in the
+// editor, which redraws only on changes, the exposure adapts instantly (UE: non-realtime viewports).
 //   1. histogram of log2 luminance (one pixel per METER_STRIDE^2 block, center weighted, black ignored)
 //   2. percentile-trimmed mean -> target EV, temporal adaptation, state kept on the GPU
 //   3. scale the HDR color buffer in place, with local exposure (UE PostProcessLocalExposure): a bilateral
@@ -53,20 +56,28 @@ private:
 	float center_sigma = 0.25f;
 	float fixed_dt = 0.0f;
 	bool snap = false;
-	// Local exposure (UE defaults): 1 = off. Below 1 compresses the local base luminance toward middle grey.
+	// Local exposure: 1 = off. Below 1 compresses the local base luminance toward middle grey. Shadows are
+	// lifted more than UE's defaults (0.8 / 0.8 / 0.6) and the base leans on the bilateral grid, so dark
+	// objects against a bright background (backlit figures) open up like they do for the eye.
 	float local_highlight_contrast = 0.8f;
-	float local_shadow_contrast = 0.8f;
-	float local_blurred_blend = 0.6f; // base: 0 = bilateral grid (edge aware), 1 = wide blur
+	float local_shadow_contrast = 0.5f;
+	float local_blurred_blend = 0.3f; // base: 0 = bilateral grid (edge aware), 1 = wide blur
 
 	godot::RenderingDevice *rd = nullptr;
 	godot::RID shaders[5];
 	godot::RID pipelines[5];
 	godot::RID hist_buffer;
-	godot::RID state_buffer;
+	struct ViewState {
+		godot::RID buffer;
+		uint64_t last_usec = 0;
+		uint32_t last_use = 0;
+		int64_t area = 0;
+	};
+	std::unordered_map<uint64_t, ViewState> views; // render thread only
+	ViewState &_view_state(uint64_t p_id);
 	godot::RID le_buffers[4]; // grid, blurred grid, tile means, blurred tile means
 	godot::Vector2i le_grid_size;
 	void _ensure_local_exposure(const godot::Vector2i &p_size);
-	uint64_t last_usec = 0;
 	bool ready = false;
 	// Meter before transparent objects (Label3D, particles, glass) are drawn, apply after them
 	// (engine patch: CompositorEffect.extra_callback_types). Without the patch: meter and apply after them.
@@ -80,7 +91,7 @@ private:
 
 	void _create_resources();
 	void _free_resources();
-	godot::PackedByteArray _push_constants(const godot::Vector2i &p_size, float p_dt) const;
+	godot::PackedByteArray _push_constants(const godot::Vector2i &p_size, float p_dt, bool p_snap) const;
 
 protected:
 	static void _bind_methods();
