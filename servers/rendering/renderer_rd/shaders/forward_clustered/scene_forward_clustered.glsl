@@ -2513,11 +2513,13 @@ void fragment_shader(in SceneData scene_data) {
 	}
 
 	if (sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_GI_BUFFERS) && implementation_data.gi_volume_half_extent > 0.0) {
-		// Transparent surface with external GI (the GI buffers hold the GI of the opaque surface behind it):
-		// indirect light from the GI volume at its own position, nudged along the normal by half a cell.
-		// The volume is n x n x 2n: z < n mean over all directions, z >= n over the upper hemisphere; the
-		// lower hemisphere is 2 * mean - upper, blended by the world normal's height.
-		// Specular keeps the sky reflection, darkened like the ambient (indoors the sky is not visible).
+		// Transparent surface with external GI. The GI buffers hold the GI of the opaque surface behind it; their
+		// ambient alpha is 2 + that surface's view depth (1 = no depth). Close behind, that GI is used as is.
+		// Far behind, the indirect light comes from the GI volume at the surface's own position, nudged along the normal by half a cell:
+		// n x n x 2n, z < n mean over all directions, z >= n over the upper hemisphere, blended by the world
+		// normal's height. Specular keeps the sky reflection, darkened like the ambient.
+		vec3 vol_amb = ambient_light;
+		vec3 vol_spec = indirect_specular_light;
 		float gi_half = implementation_data.gi_volume_half_extent;
 		float gi_n = float(textureSize(sampler3D(gi_volume_texture, SAMPLER_LINEAR_CLAMP), 0).z) * 0.5;
 		vec3 gi_world_n = mat3(inv_view_matrix) * indirect_normal;
@@ -2527,13 +2529,26 @@ void fragment_shader(in SceneData scene_data) {
 			gi_uvw.z = clamp(gi_uvw.z * 0.5, 0.25 / gi_n, 0.5 - 0.25 / gi_n);
 			vec3 gi_mean = textureLod(sampler3D(gi_volume_texture, SAMPLER_LINEAR_CLAMP), gi_uvw, 0.0).rgb;
 			vec3 gi_up = textureLod(sampler3D(gi_volume_texture, SAMPLER_LINEAR_CLAMP), gi_uvw + vec3(0.0, 0.0, 0.5), 0.0).rgb;
-			vec3 gi_amb = max(gi_mean + (gi_up - gi_mean) * clamp(gi_world_n.y, -1.0, 1.0), vec3(0.0));
-			const vec3 lum_w = vec3(0.2126, 0.7152, 0.0722);
-			float sky_lum = dot(ambient_light, lum_w);
-			float occ = sky_lum > 1e-6 ? clamp(dot(gi_amb, lum_w) / sky_lum, 0.0, 1.0) : 1.0;
-			indirect_specular_light *= occ;
-			ambient_light = gi_amb;
+			vol_amb = max(gi_mean + (gi_up - gi_mean) * clamp(gi_world_n.y, -1.0, 1.0), vec3(0.0));
 		}
+#ifdef USE_MULTIVIEW
+		vec4 behind_amb = textureLod(sampler2DArray(ambient_buffer, SAMPLER_NEAREST_CLAMP), vec3(screen_uv, ViewIndex), 0.0);
+		vec4 behind_refl = textureLod(sampler2DArray(reflection_buffer, SAMPLER_NEAREST_CLAMP), vec3(screen_uv, ViewIndex), 0.0);
+#else
+		vec4 behind_amb = textureLod(sampler2D(ambient_buffer, SAMPLER_NEAREST_CLAMP), screen_uv, 0.0);
+		vec4 behind_refl = textureLod(sampler2D(reflection_buffer, SAMPLER_NEAREST_CLAMP), screen_uv, 0.0);
+#endif
+		float near_w = 0.0;
+		if (behind_amb.a >= 2.0) {
+			float gap = (behind_amb.a - 2.0) + vertex.z; // view depth behind minus own view depth
+			near_w = 1.0 - smoothstep(0.3, 1.5, gap);
+		}
+		const vec3 lum_w = vec3(0.2126, 0.7152, 0.0722);
+		float sky_lum = dot(ambient_light, lum_w);
+		float occ = sky_lum > 1e-6 ? clamp(dot(vol_amb, lum_w) / sky_lum, 0.0, 1.0) : 1.0;
+		vol_spec *= occ;
+		ambient_light = mix(vol_amb, behind_amb.rgb, near_w);
+		indirect_specular_light = mix(vol_spec, mix(indirect_specular_light, behind_refl.rgb, clamp(behind_refl.a, 0.0, 1.0)), near_w);
 	}
 
 	if (!sc_use_forward_gi() && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_GI_BUFFERS)) { //use GI buffers
@@ -2577,7 +2592,7 @@ void fragment_shader(in SceneData scene_data) {
 		vec4 buffer_reflection = textureLod(sampler2D(reflection_buffer, SAMPLER_LINEAR_CLAMP), coord, 0.0);
 #endif // USE_MULTIVIEW
 
-		ambient_light = mix(ambient_light, buffer_ambient.rgb, buffer_ambient.a);
+		ambient_light = mix(ambient_light, buffer_ambient.rgb, min(buffer_ambient.a, 1.0)); // external GI stores depth in alpha above 1
 		indirect_specular_light = mix(indirect_specular_light, buffer_reflection.rgb, buffer_reflection.a);
 	}
 #endif // !USE_LIGHTMAP
