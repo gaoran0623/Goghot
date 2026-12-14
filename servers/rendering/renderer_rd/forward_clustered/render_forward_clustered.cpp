@@ -4587,12 +4587,14 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(u);
 	}
 	{
-		// External GI volume (Goghot): indirect light of transparent surfaces.
+		// External GI volume (Goghot): indirect light of transparent surfaces. Bound for the alpha pass only:
+		// the extension writes it every frame, and a read in every pass makes the render graph order the
+		// whole frame around that write (the frame got several times slower on the GPU).
 		RD::Uniform u;
 		u.binding = 39;
 		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		RID gi_volume;
-		if (p_render_data && p_render_data->reflection_probe.is_null() && is_environment(p_render_data->environment)) {
+		if (p_render_list == RENDER_LIST_ALPHA && p_render_data && p_render_data->reflection_probe.is_null() && is_environment(p_render_data->environment)) {
 			gi_volume = environment_get_volumetric_fog_gi_volume(p_render_data->environment);
 			if (gi_volume.is_valid() && !RD::get_singleton()->texture_is_valid(gi_volume)) {
 				gi_volume = RID();
