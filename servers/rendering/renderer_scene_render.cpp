@@ -422,6 +422,10 @@ void RendererSceneRender::goghot_gi_set_effects(const Vector<RID> &p_effects) {
 	compositor_storage.goghot_gi_set_effects(p_effects);
 }
 
+void RendererSceneRender::goghot_gi_set_replaces_auto_exposure(bool p_enable) {
+	compositor_storage.goghot_gi_set_replaces_auto_exposure(p_enable);
+}
+
 // GLOW
 
 void RendererSceneRender::environment_set_glow(RID p_env, bool p_enable, Vector<float> p_levels, float p_intensity, float p_strength, float p_mix, float p_bloom_threshold, RSE::EnvironmentGlowBlendMode p_blend_mode, float p_hdr_bleed_threshold, float p_hdr_bleed_scale, float p_hdr_luminance_cap, float p_glow_map_strength, RID p_glow_map) {

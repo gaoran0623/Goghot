@@ -1,5 +1,6 @@
 #pragma once
 
+#include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/node.hpp>
 #include <godot_cpp/classes/geometry_instance3d.hpp>
 #include <godot_cpp/classes/mesh.hpp>
@@ -54,6 +55,8 @@ struct GIMaterial {
 	bool emission_multiply = false;
 	float emission_energy = 1.0f;
 	godot::Color emission_texture_average = godot::Color(1, 1, 1); // linear (voxel tier)
+	bool front_only = false; // rays pass through its back faces (terrain: a probe just under the GI mesh still sees out)
+	bool capture = false; // ShaderMaterial without readable albedo uniforms: albedo from a render of it (material capture)
 };
 
 struct GIInstance {
@@ -127,6 +130,37 @@ protected:
 	// Per update: materials by RID (each distinct material is evaluated once per frame).
 	std::unordered_map<uint64_t, GIMaterial> frame_materials;
 	const GIMaterial &_material_cached(const godot::Ref<godot::Material> &p_mat);
+	// Material capture: a ShaderMaterial whose albedo the tracer cannot read (no albedo / texture_albedo
+	// uniforms: procedural colour, texture mixes, ...) is rendered once, unlit (Godot's unshaded debug
+	// draw runs the material's own shader), on a mesh that uses it; the average colour of the covered
+	// pixels becomes its GI albedo. A few small RenderingServer viewports, a few frames each; when a batch
+	// is done every node is re-read once so the new albedo reaches the tracer.
+	struct CaptureJob {
+		uint64_t mat_id = 0;
+		godot::Ref<godot::Material> mat;
+		godot::Ref<godot::Mesh> mesh;
+		godot::RID vp, cam, inst;
+		uint32_t wait = 0;
+	};
+	std::unordered_map<uint64_t, godot::Color> captured; // material RID id -> linear average albedo
+	std::unordered_set<uint64_t> capture_pending;
+	std::vector<CaptureJob> capture_queue, capture_active;
+	godot::RID capture_scenario, capture_env;
+	bool capture_invalidate = false;
+	// Terrain3D nodes: one GI mesh + baked colour texture per region (gi_scene.cpp, _collect_terrain).
+	struct TerrainTile {
+		std::shared_ptr<const GIMeshCPU> mesh;
+		std::shared_ptr<const std::vector<GIMaterial>> materials;
+		godot::AABB aabb;
+		godot::Ref<godot::ImageTexture> texture;
+	};
+	std::unordered_map<uint64_t, std::vector<TerrainTile>> terrain_tiles; // Terrain3D node id
+	std::unordered_map<int, godot::Color> terrain_tex_colors; // ground texture id -> linear average albedo
+	godot::Color _terrain_texture_color(godot::Object *p_assets, int p_id);
+	void _collect_terrain(godot::Node *p_node, GISceneSnapshot &r_snap, std::unordered_map<uint64_t, uint32_t> &r_mesh_index);
+	void _capture_request(const godot::Ref<godot::Material> &p_mat, const godot::Ref<godot::Mesh> &p_mesh);
+	void _capture_step();
+	void _capture_free();
 	std::shared_ptr<const std::vector<GIMaterial>> _materials_of(const godot::Ref<godot::Mesh> &p_mesh, const GIMeshCPU &p_cpu,
 			const godot::Ref<godot::Material> &p_override, const godot::GeometryInstance3D *p_geo);
 	// World tracer culling of small, distant instances (their GI contribution is negligible; on screen
@@ -161,6 +195,18 @@ protected:
 	};
 	std::unordered_map<uint64_t, MMAggregate> mm_aggregates;
 	uint64_t update_frame = 0;
+	// Foliage thinning: alpha tested surfaces with many triangles (leaf cards) are traced as opaque
+	// geometry that keeps each triangle with probability = its alpha coverage (gi_scene.cpp, _thinned).
+	struct ThinEntry {
+		std::shared_ptr<const GIMeshCPU> mesh;
+		std::shared_ptr<const std::vector<GIMaterial>> src_mats, mats;
+	};
+	std::unordered_map<uint64_t, ThinEntry> thin_cache; // mesh id ^ material set
+	std::shared_ptr<const GIMeshCPU> thin_last_src; // memo of the last _thinned call (held: no address reuse)
+	std::shared_ptr<const std::vector<GIMaterial>> thin_last_src_mats;
+	ThinEntry thin_last;
+	std::unordered_map<uint64_t, std::pair<std::shared_ptr<const std::vector<uint8_t>>, godot::Vector2i>> alpha_masks; // texture RID id -> downsampled alpha
+	void _thinned(std::shared_ptr<const GIMeshCPU> &io_mesh, std::shared_ptr<const std::vector<GIMaterial>> &io_mats);
 	// One instance of p_mesh (materials: p_override, else the mesh's surface materials).
 	void _add_instance(GISceneSnapshot &r_snap, std::unordered_map<uint64_t, uint32_t> &r_mesh_index, const godot::Ref<godot::Mesh> &p_mesh,
 			const godot::Transform3D &p_xform, const godot::Ref<godot::Material> &p_override, uint64_t p_key, bool p_cast_shadow = true,
@@ -205,8 +251,16 @@ protected:
 		uint32_t hot = 0; // frames left of per-frame reading after a motion
 		bool always = false;
 		bool valid = false;
+		uint32_t snap_instance = 0, snap_light = 0; // where its instances / lights start in last_snap
 	};
 	std::unordered_map<uint64_t, NodeOut> node_out;
+	// Last snapshot sent. When no node changed its structure (instance count, mesh, materials, flags),
+	// the next one is a copy with only the changed nodes' transforms / lights patched, or the same one
+	// when nothing changed (rebuilding all instances every frame cost ~1.4 ms with 12k instances).
+	enum OutputChange { OUTPUT_SAME, OUTPUT_MOVED, OUTPUT_CHANGED };
+	static OutputChange _compare_output(const NodeOut &p_old, const GISceneSnapshot &p_new);
+	std::shared_ptr<GISceneSnapshot> last_snap;
+	const void *last_snap_gi = nullptr;
 	GISceneSnapshot scratch_snap; // per node read scratch (reused)
 	std::unordered_map<uint64_t, uint32_t> scratch_index;
 	std::unordered_map<uint64_t, std::weak_ptr<const std::vector<GIMaterial>>> material_sets; // interned by content hash

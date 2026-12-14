@@ -80,6 +80,50 @@ dusk_fog 的誤差主要來自 Godot 體積霧本身和 Cycles 的亮度差異�
 - **曝光**：直方圖自動曝光（剔除最高和最低的百分位、中心加權），可選用。
 - **場景資料**直接從引擎讀取（補丁 5），只有變動的實例才更新；TLAS 從打包好的緩衝建構，每幀不建立任何物件。
 
+## 與 Lumen、Nanite 的技術對比
+
+Goghot 的 GI 參考 Lumen 的架構，虛擬幾何參考 Nanite，但都按「改動小、收益大」做了取捨。下表是主要的異同；Lumen 和 Nanite 的部分依據 Epic 公開的資料（SIGGRAPH 講座、官方文件）。
+
+### GI：Goghot 與 Lumen
+
+| | Lumen | Goghot |
+|---|---|---|
+| Final Gather | 螢幕空間探針（約每 16 像素一個，自適應補點），每個探針 8×8 條八面體方向光線，按 BRDF 和上一幀的入射光做重要性採樣 | 同樣的思路：每 16×16 像素一個探針，深度或法線突變處補點；每個探針 32 條光線（可調），重要性採樣 |
+| 追蹤順序 | 螢幕追蹤 → 網格距離場 / 全域距離場（軟體），或硬體光追 → 天空 | 螢幕追蹤（HZB）→ 硬體光追（A 檔）或體素 HDDA（B 檔）→ 天空 |
+| 沒有光追的顯卡 | 軟體光追：網格距離場 + 全域距離場 | B 檔：體素 clipmap + HDDA；C 檔只做螢幕空間 |
+| 命中點的光照 | Surface Cache：每個網格預先擷取幾張「卡片」（材質、直接光、輻射度），光線命中後查卡片；硬體光追也可以選 Hit Lighting，在命中點跑材質和光照 | 每個實例一張低解析度的 albedo / 自發光表；命中點即時算直接光（陰影光線），間接光查輻射快取。ShaderMaterial 只有平均色（材質擷取） |
+| 多次反彈 | Surface Cache 上的輻射度迭代，加上世界空間輻射快取 | 世界空間雜湊輻射快取（SHaRC 的思路），以相機為中心的 clipmap |
+| 反射 | 粗糙表面重用探針；較光滑的表面單獨追蹤反射光線，命中點同樣查 Surface Cache 或跑 Hit Lighting | 粗糙表面重用探針；光滑表面先 SSR，失敗再交給世界追蹤器 |
+| 半透明、體積霧 | 半透明體積（Translucency Volume），體積霧也採樣它 | 半透明和體積霧直接採樣輻射快取（引擎補丁 3）；alpha 混合材質讓 GI 光線按顏色濾光穿過 |
+| 小光源、縫隙 | 較新版本有實驗性的 ReSTIR Gather | 可選的探針級 ReSTIR（預設關） |
+| 曝光 | 引擎的自動曝光（Eye Adaptation） | 直方圖自動曝光，按絕對亮度模擬人眼適應 |
+| 整合方式 | 引擎內建 | GDExtension + 少量各自獨立的引擎補丁；在 Environment 勾選即可 |
+
+- **主要差距**：
+  - 沒有 Surface Cache：命中點的材質只有低解析度的表，ShaderMaterial 只有平均色，反射裡複雜材質的細節不如 Lumen。
+  - 沒有距離場軟體追蹤：沒有光追的顯卡用 B 檔，比 Lumen 的軟體光追偏暗、偏模糊。
+  - 規模：Lumen 在大型開放世界和主機上都經過驗證；Goghot 只在 RTX 5070 和中型場景上測過。
+- **較簡單的地方**：硬體光追是預設路徑，命中點即時算直接光，不用維護卡片；場景資料由引擎直接交出（補丁 5），只有變動的實例才更新。
+
+### 虛擬幾何：Goghot 與 Nanite
+
+Goghot 的虛擬幾何是 `modules/cluster_lod` 加上 Forward+ 的幾個引擎補丁，只做了 Nanite 的一部分：
+
+| | Nanite | Goghot |
+|---|---|---|
+| Cluster 和層級 | 每個 cluster 128 個三角形；cluster 分組，鎖住組的外邊界做簡化，形成 DAG；不同精度拼接沒有裂縫 | 相同：最多 128 個三角形、DAG、鎖住組的外邊界；誤差和包圍球自下而上單調傳遞。開放邊多、零件分散的網格簡化到約 30% 就停 |
+| 選精度 | GPU 遍歷 cluster 的 BVH（持久執行緒），按螢幕誤差選切面 | 每個實例 × 表面派發一次 compute，每個執行緒一個 cluster（按父誤差排序，只測可能選中的前綴）；沒有 BVH，每個實例有固定的派發成本，所以較遠時改用 Godot 原有的整體 LOD |
+| 剔除 | 視錐 + 兩個 pass 的 HZB 遮擋剔除 | 視錐 + 法線錐（背面）剔除；沒有 HZB 遮擋剔除（深度預 pass 已經讓被擋住的像素不著色）。蒙皮、多視角、會改頂點的材質不剔除 |
+| 光柵化 | 大三角形用硬體光柵，小三角形用 compute 軟體光柵（64 位原子操作寫可見性緩衝） | 只有硬體光柵：每個選中的 cluster 一條間接繪製命令，帶計數的多重間接繪製 |
+| 著色 | 可見性緩衝 → 按材質分類著色 | 預設是 G-buffer 延遲光照（光照每像素只做一次）；也可以開真正的可見性緩衝（預設關，目前比 G-buffer 路徑慢） |
+| 陰影 | Virtual Shadow Maps，按頁快取 | Godot 原有的陰影圖，加上方向光遠級聯快取；每個陰影區域選自己的切面，方向光陰影用更粗的精度 |
+| 光追 | 光追用 fallback 網格（較新版本可以直接追 Nanite 幾何） | 光追用 Godot 匯入時生成的 LOD 中、誤差不超過網格尺寸 2% 的最粗一級；計劃改用 DAG 的粗級 |
+| 串流 | 按頁串流 cluster，模型大小不受顯存限制 | 不串流，全部常駐顯存 |
+| 支援範圍 | 靜態網格、蒙皮（較新版本）、masked 材質、World Position Offset 等 | MeshInstance3D 的網格（匯入時勾選 `cluster_lod/enabled`）；MultiMesh 和粒子走原路徑；只支援 Forward+ |
+
+- **收益**：主要在單個大網格近處和遠處同時可見的時候（地形、建築、高模掃描）。小物體多的場景，Godot 原有的整體 LOD 已經夠用。
+- **暫不做**：軟體光柵（小三角形）和串流，桌面遊戲的優先級低。
+
 ## 引擎補丁
 
 每一項都是獨立的 commit（前綴 `[engine]`），方便 rebase 上游：
@@ -139,6 +183,24 @@ cd goghot && scons target=template_debug
 引擎請用 **MinGW（GCC）加 `production=yes`** 編譯（例如 winget 安裝 `BrechtSanders.WinLibs.POSIX.UCRT`，必要時用 `mingw_prefix=` 指定路徑），跟官方發行版一樣。用 MSVC 編的引擎，GDScript 會慢好幾倍（MSVC 沒有 computed goto，預設也不開 LTO）。擴充用 MSVC 或 MinGW 編都可以。
 
 擴充用的 `goghot/api/extension_api.json` 是從本分支的引擎匯出的（`godot --headless --dump-extension-api`），所以擴充要搭配本分支的引擎使用。
+
+### 匯出遊戲
+
+遊戲要用本分支編的匯出模板匯出；官方模板沒有 Goghot 的引擎補丁，GI 和曝光會失效。
+
+```
+scons platform=windows target=template_release use_mingw=yes production=yes d3d12=no accesskit=no
+scons platform=windows target=template_debug use_mingw=yes production=yes d3d12=no accesskit=no
+cd goghot && scons target=template_release
+```
+
+1. 把 `bin/` 裡的模板複製到 `%APPDATA%\Godot\export_templates\<版本>\`（版本就是編輯器 `--version` 的前段，例如 `4.8.rc`），並改名：
+   - `godot.windows.template_release.x86_64.exe` → `windows_release_x86_64.exe`
+   - `godot.windows.template_release.x86_64.console.exe` → `windows_release_x86_64_console.exe`
+   - debug 的兩個檔案同理（`windows_debug_x86_64.exe`、`windows_debug_x86_64_console.exe`）
+2. 把 `goghot/testbench/addons/goghot/bin/goghot.windows.template_release.x86_64.dll` 放到專案的 `addons/goghot/bin/`。匯出時 Godot 會自動把它複製到遊戲執行檔旁邊。
+
+模板和編輯器必須來自同一次原始碼（同一個版本號），否則編輯器找不到模板。
 
 ## 捐贈
 

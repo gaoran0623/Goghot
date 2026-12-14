@@ -80,6 +80,50 @@ A unified final gather with interchangeable world tracers:
 - **Exposure**: optional histogram auto exposure (trimmed high / low percentiles, center weighted).
 - **Scene data** comes straight from the engine (patch 5): only changed instances are updated, and the TLAS is built from a packed buffer without creating any objects per frame.
 
+## Comparison with Lumen and Nanite
+
+Goghot's GI follows Lumen's architecture and its virtual geometry follows Nanite, but both keep only what gives a large gain for a small change. The tables below list the main similarities and differences; the Lumen and Nanite columns are based on Epic's public material (SIGGRAPH talks, official documentation).
+
+### GI: Goghot and Lumen
+
+| | Lumen | Goghot |
+|---|---|---|
+| Final gather | Screen-space probes (about one per 16 pixels, adaptive placement), 8×8 octahedral rays per probe, importance sampled from the BRDF and last frame's incoming light | Same idea: one probe per 16×16 pixels plus probes where depth or normals change sharply; 32 rays per probe (configurable), importance sampled |
+| Trace order | Screen traces → mesh distance fields / global distance field (software) or hardware ray tracing → sky | Screen traces (HZB) → hardware ray tracing (tier A) or voxel HDDA (tier B) → sky |
+| GPUs without ray tracing | Software ray tracing: mesh distance fields + global distance field | Tier B: voxel clipmap + HDDA; tier C is screen space only |
+| Lighting at the hit | Surface Cache: a few "cards" captured per mesh (material, direct light, radiosity), looked up at the hit; hardware ray tracing can also use Hit Lighting, which runs the material and lighting at the hit | A low-resolution albedo / emission table per instance; direct light computed at the hit (shadow rays), indirect light from the radiance cache. ShaderMaterial gives only its average color (material capture) |
+| Multiple bounces | Radiosity on the Surface Cache, plus a world-space radiance cache | World-space spatial hash radiance cache (SHaRC style), camera-centered clipmap |
+| Reflections | Rough surfaces reuse the probes; glossier ones trace their own reflection rays, lit from the Surface Cache or with Hit Lighting | Rough surfaces reuse the probes; glossy ones use SSR with a world tracer fallback |
+| Translucency, volumetric fog | Translucency Volume, also sampled by the fog | Translucent surfaces and volumetric fog sample the radiance cache (engine patch 3); alpha-blended materials let GI rays through, filtered by their color |
+| Small lights, gaps | Experimental ReSTIR Gather in newer versions | Optional probe-level ReSTIR (off by default) |
+| Exposure | The engine's auto exposure (Eye Adaptation) | Histogram auto exposure that simulates eye adaptation from absolute luminance |
+| Integration | Built into the engine | A GDExtension + a few independent engine patches; a checkbox in Environment |
+
+- **Main gaps**:
+  - No Surface Cache: hit materials come from low-resolution tables and ShaderMaterial only gives its average color, so complex materials show less detail in reflections than with Lumen.
+  - No distance field software tracing: GPUs without ray tracing use tier B, which is darker and blurrier than Lumen's software ray tracing.
+  - Scale: Lumen is proven on large open worlds and consoles; Goghot has only been measured on an RTX 5070 with mid-sized scenes.
+- **Simpler**: hardware ray tracing is the default path and direct light is computed at the hit, so there are no cards to maintain; the engine hands the scene data over directly (patch 5) and only changed instances are updated.
+
+### Virtual geometry: Goghot and Nanite
+
+Goghot's virtual geometry is `modules/cluster_lod` plus a few Forward+ engine patches, and covers only part of Nanite:
+
+| | Nanite | Goghot |
+|---|---|---|
+| Clusters and hierarchy | 128 triangles per cluster; clusters are grouped and simplified with the group's outer boundary locked, forming a DAG; levels of detail join without cracks | Same: at most 128 triangles, a DAG, outer group boundaries locked; errors and bounding spheres increase monotonically up the DAG. Meshes with many open edges or loose parts stop simplifying at about 30% |
+| Level of detail selection | GPU traversal of a cluster BVH (persistent threads), cut chosen by screen-space error | One compute dispatch per instance × surface, one thread per cluster (sorted by parent error, only the prefix that can be selected is tested); no BVH and a fixed cost per instance, so farther away Godot's own whole-mesh LOD is drawn instead |
+| Culling | Frustum + two-pass HZB occlusion culling | Frustum + normal cone (backface) culling; no HZB occlusion culling (the depth prepass already keeps hidden pixels from being shaded). Skinned meshes, multiview and materials that move vertices are not culled |
+| Rasterization | Hardware raster for large triangles, compute software raster for small ones (64-bit atomics into the visibility buffer) | Hardware raster only: one indirect draw per selected cluster, multi-draw indirect with a count buffer |
+| Shading | Visibility buffer → shading binned by material | G-buffer deferred lighting by default (lighting runs once per pixel); a true visibility buffer is optional (off by default, currently slower than the G-buffer path) |
+| Shadows | Virtual Shadow Maps with page caching | Godot's shadow maps, plus caching of far directional cascades; each shadow region selects its own cut, coarser for directional shadows |
+| Ray tracing | A fallback mesh (newer versions can trace Nanite geometry directly) | The coarsest Godot import LOD whose error is at most 2% of the mesh size; the DAG's coarse levels are planned |
+| Streaming | Cluster pages are streamed, so model size is not limited by VRAM | No streaming, everything stays resident |
+| Coverage | Static meshes, skinned meshes (newer versions), masked materials, World Position Offset and more | MeshInstance3D meshes (import option `cluster_lod/enabled`); MultiMesh and particles use the regular path; Forward+ only |
+
+- **Gains**: mostly when a single large mesh is visible both near and far (terrain, buildings, high-poly scans). In scenes with many small objects, Godot's whole-mesh LOD is already enough.
+- **Not planned for now**: software rasterization (small triangles) and streaming, which matter less for desktop games.
+
 ## Engine patches
 
 Each one is its own commit (prefix `[engine]`) so the fork rebases cleanly:
@@ -139,6 +183,24 @@ cd goghot && scons target=template_debug
 Build the engine **with MinGW (GCC) and `production=yes`** (for example WinLibs, winget `BrechtSanders.WinLibs.POSIX.UCRT`; point `mingw_prefix=` at it if needed), like the official releases. An MSVC-built engine runs GDScript several times slower (MSVC has no computed goto and no LTO by default). The extension can be built with either.
 
 The extension's `goghot/api/extension_api.json` is dumped from this fork's engine (`godot --headless --dump-extension-api`), so the extension has to be used with this fork's engine.
+
+### Exporting a game
+
+Export with templates built from this fork. The official templates lack the Goghot engine patches, so GI and exposure would not work.
+
+```
+scons platform=windows target=template_release use_mingw=yes production=yes d3d12=no accesskit=no
+scons platform=windows target=template_debug use_mingw=yes production=yes d3d12=no accesskit=no
+cd goghot && scons target=template_release
+```
+
+1. Copy the templates from `bin/` to `%APPDATA%\Godot\export_templates\<version>\` (the version is the first part of the editor's `--version`, for example `4.8.rc`) and rename them:
+   - `godot.windows.template_release.x86_64.exe` → `windows_release_x86_64.exe`
+   - `godot.windows.template_release.x86_64.console.exe` → `windows_release_x86_64_console.exe`
+   - the same for the two debug files (`windows_debug_x86_64.exe`, `windows_debug_x86_64_console.exe`)
+2. Put `goghot/testbench/addons/goghot/bin/goghot.windows.template_release.x86_64.dll` in the project's `addons/goghot/bin/`. Godot copies it next to the game executable when exporting.
+
+The templates and the editor must be built from the same source (same version), or the editor will not find them.
 
 ## Donations
 

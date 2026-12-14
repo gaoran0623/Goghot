@@ -1545,6 +1545,22 @@ Array ArrayMesh::_get_surfaces() const {
 
 	Array ret;
 	for (int i = 0; i < surfaces.size(); i++) {
+		if (surfaces[i].cluster_pages.is_valid()) {
+			// Paged: the data is in the page file.
+			Dictionary data = surfaces[i].cluster_pages_data.duplicate();
+			data["cluster_pages"] = surfaces[i].cluster_pages;
+			if (surfaces[i].material.is_valid()) {
+				data["material"] = surfaces[i].material;
+			}
+			if (!surfaces[i].name.is_empty()) {
+				data["name"] = surfaces[i].name;
+			}
+			if (surfaces[i].is_2d) {
+				data["2d"] = true;
+			}
+			ret.push_back(data);
+			continue;
+		}
 		RenderingServerTypes::SurfaceData surface = RS::get_singleton()->mesh_get_surface(mesh, i);
 		Dictionary data;
 		data["format"] = surface.format;
@@ -1586,6 +1602,14 @@ Array ArrayMesh::_get_surfaces() const {
 			data["blend_shapes"] = surface.blend_shape_data;
 		}
 
+		if (surface.cluster_info.size()) {
+			Array cluster_lod;
+			cluster_lod.push_back(PackedInt32Array(surface.cluster_indices));
+			cluster_lod.push_back(PackedInt32Array(surface.cluster_info));
+			cluster_lod.push_back(PackedFloat32Array(surface.cluster_bounds));
+			data["cluster_lod"] = cluster_lod;
+		}
+
 		if (surfaces[i].material.is_valid()) {
 			data["material"] = surfaces[i].material;
 		}
@@ -1618,18 +1642,38 @@ void ArrayMesh::_set_surfaces(const Array &p_surfaces) {
 	Vector<Ref<Material>> surface_materials;
 	Vector<String> surface_names;
 	Vector<bool> surface_2d;
+	Vector<Ref<Resource>> surface_pages;
+	Vector<Dictionary> surface_pages_data;
 
 	for (int i = 0; i < p_surfaces.size(); i++) {
 		RenderingServerTypes::SurfaceData surface;
 		Dictionary d = p_surfaces[i];
 		ERR_FAIL_COND(!d.has("format"));
 		ERR_FAIL_COND(!d.has("primitive"));
-		ERR_FAIL_COND(!d.has("vertex_data"));
+		Ref<Resource> pages;
+		if (d.has("cluster_pages")) {
+			// Paged surface: its data is read from the page file.
+			pages = d["cluster_pages"];
+			ERR_FAIL_COND(pages.is_null() || pages->get_path().is_empty());
+			surface.cluster_pages_path = pages->get_path();
+			Dictionary pd = d.duplicate();
+			pd.erase("cluster_pages");
+			pd.erase("material");
+			pd.erase("name");
+			pd.erase("2d");
+			surface_pages_data.push_back(pd);
+		} else {
+			surface_pages_data.push_back(Dictionary());
+			ERR_FAIL_COND(!d.has("vertex_data"));
+		}
+		surface_pages.push_back(pages);
 		ERR_FAIL_COND(!d.has("vertex_count"));
 		ERR_FAIL_COND(!d.has("aabb"));
 		surface.format = d["format"];
 		surface.primitive = RSE::PrimitiveType(int(d["primitive"]));
-		surface.vertex_data = d["vertex_data"];
+		if (d.has("vertex_data")) {
+			surface.vertex_data = d["vertex_data"];
+		}
 		surface.vertex_count = d["vertex_count"];
 		if (d.has("attribute_data")) {
 			surface.attribute_data = d["attribute_data"];
@@ -1646,6 +1690,8 @@ void ArrayMesh::_set_surfaces(const Array &p_surfaces) {
 		if (d.has("index_data")) {
 			ERR_FAIL_COND(!d.has("index_count"));
 			surface.index_data = d["index_data"];
+			surface.index_count = d["index_count"];
+		} else if (pages.is_valid() && d.has("index_count")) {
 			surface.index_count = d["index_count"];
 		}
 
@@ -1671,6 +1717,14 @@ void ArrayMesh::_set_surfaces(const Array &p_surfaces) {
 			surface.blend_shape_data = d["blend_shapes"];
 		}
 
+		if (d.has("cluster_lod")) {
+			Array cluster_lod = d["cluster_lod"];
+			ERR_FAIL_COND(cluster_lod.size() != 3);
+			surface.cluster_indices = cluster_lod[0];
+			surface.cluster_info = cluster_lod[1];
+			surface.cluster_bounds = cluster_lod[2];
+		}
+
 		Ref<Material> material;
 		if (d.has("material")) {
 			material = d["material"];
@@ -1691,7 +1745,7 @@ void ArrayMesh::_set_surfaces(const Array &p_surfaces) {
 
 #ifndef DISABLE_DEPRECATED
 		uint64_t surface_version = surface.format & (ARRAY_FLAG_FORMAT_VERSION_MASK << ARRAY_FLAG_FORMAT_VERSION_SHIFT);
-		if (surface_version != ARRAY_FLAG_FORMAT_CURRENT_VERSION) {
+		if (surface_version != ARRAY_FLAG_FORMAT_CURRENT_VERSION && pages.is_null()) {
 			RS::get_singleton()->fix_surface_compatibility(surface, get_path());
 			surface_version = surface.format & (RSE::ARRAY_FLAG_FORMAT_VERSION_MASK << RSE::ARRAY_FLAG_FORMAT_VERSION_SHIFT);
 			ERR_FAIL_COND_MSG(surface_version != RSE::ARRAY_FLAG_FORMAT_CURRENT_VERSION,
@@ -1742,9 +1796,33 @@ void ArrayMesh::_set_surfaces(const Array &p_surfaces) {
 		s.primitive = PrimitiveType(surface_data[i].primitive);
 		s.array_length = surface_data[i].vertex_count;
 		s.index_array_length = surface_data[i].index_count;
+		s.cluster_pages = surface_pages[i];
+		s.cluster_pages_data = surface_pages_data[i];
 
 		surfaces.push_back(s);
 	}
+}
+
+void ArrayMesh::surface_set_cluster_pages(int p_idx, const Ref<Resource> &p_pages, const RenderingServerTypes::SurfaceData &p_data) {
+	ERR_FAIL_INDEX(p_idx, surfaces.size());
+	Surface &s = surfaces.write[p_idx];
+	s.cluster_pages = p_pages;
+	s.cluster_pages_data = Dictionary();
+	if (p_pages.is_null()) {
+		return;
+	}
+	Dictionary &d = s.cluster_pages_data;
+	d["format"] = p_data.format;
+	d["primitive"] = p_data.primitive;
+	d["vertex_count"] = p_data.vertex_count;
+	d["index_count"] = p_data.index_count;
+	d["aabb"] = p_data.aabb;
+	d["uv_scale"] = p_data.uv_scale;
+	Array cluster_lod;
+	cluster_lod.push_back(PackedInt32Array()); // Read from the page file.
+	cluster_lod.push_back(PackedInt32Array(p_data.cluster_info));
+	cluster_lod.push_back(PackedFloat32Array(p_data.cluster_bounds));
+	d["cluster_lod"] = cluster_lod;
 }
 
 bool ArrayMesh::_get(const StringName &p_name, Variant &r_ret) const {

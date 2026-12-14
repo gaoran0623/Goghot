@@ -30,6 +30,11 @@
 
 #include "mesh_storage.h"
 
+#include "core/config/project_settings.h"
+#include "core/os/os.h"
+
+#include "core/templates/sort_array.h"
+
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -188,6 +193,13 @@ MeshStorage::MeshStorage() {
 }
 
 MeshStorage::~MeshStorage() {
+	if (cluster_io) {
+		cluster_io->exit.set();
+		cluster_io->semaphore.post();
+		cluster_io->thread.wait_to_finish();
+		memdelete(cluster_io);
+		cluster_io = nullptr;
+	}
 	//def buffers
 	for (int i = 0; i < DEFAULT_RD_BUFFER_MAX; i++) {
 		RD::get_singleton()->free_rid(mesh_default_rd_buffers[i]);
@@ -265,6 +277,44 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	ERR_FAIL_NULL(mesh);
 
 	ERR_FAIL_COND(mesh->surface_count == RSE::MAX_MESH_SURFACES);
+
+	if (!p_surface.cluster_pages_path.is_empty()) {
+		// Paged surface: streamed from its page file, or (where it cannot stream) made whole from it.
+		Ref<ClusterLODPages> pages;
+		pages.instantiate();
+		Error err = pages->open_file(p_surface.cluster_pages_path);
+		RenderingServerTypes::SurfaceData sd = p_surface;
+		sd.cluster_pages_path = String();
+		Mesh::Surface probe;
+		probe.format = sd.format;
+		probe.primitive = sd.primitive;
+		if (err == OK && _cluster_stream_allowed(mesh, probe)) {
+			// A placeholder surface; the streaming setup replaces its buffers with the page pools.
+			uint32_t offsets[RSE::ARRAY_MAX];
+			uint32_t vs, ns, as, ss;
+			RS::get_singleton()->mesh_surface_make_offsets_from_format(sd.format, 3, 3, offsets, vs, ns, as, ss);
+			sd.vertex_count = 3;
+			sd.vertex_data = Vector<uint8_t>();
+			sd.vertex_data.resize_initialized(3 * (vs + ns));
+			sd.attribute_data = Vector<uint8_t>();
+			sd.attribute_data.resize_initialized(3 * as);
+			sd.index_count = (sd.format & RSE::ARRAY_FORMAT_INDEX) ? 3 : 0;
+			sd.index_data = Vector<uint8_t>();
+			sd.index_data.resize_initialized(sd.index_count * sizeof(uint16_t));
+			sd.lods.clear();
+			sd.cluster_indices.clear();
+			cluster_pages_pending = pages;
+			mesh_add_surface(p_mesh, sd);
+			cluster_pages_pending.unref();
+			return;
+		}
+		if (err == OK) {
+			err = pages->rebuild(sd);
+		}
+		ERR_FAIL_COND_MSG(err != OK, vformat("Cannot read the cluster LOD pages of a mesh surface from '%s'.", p_surface.cluster_pages_path));
+		mesh_add_surface(p_mesh, sd);
+		return;
+	}
 
 #ifdef DEBUG_ENABLED
 	//do a validation, to catch errors first
@@ -373,9 +423,11 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 	s->format = new_surface.format;
 	s->primitive = new_surface.primitive;
+	s->storage_buffers = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER) || !new_surface.cluster_info.is_empty();
 
 	const bool use_as_storage = (new_surface.skin_data.size() || mesh->blend_shape_count > 0);
-	const bool requested_storage_buffer = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER);
+	// Cluster LOD surfaces may be shaded from a visibility buffer, which reads the vertices as storage buffers.
+	const bool requested_storage_buffer = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER) || !new_surface.cluster_info.is_empty();
 	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 	const BitField<RD::BufferCreationBits> requested_storage_flag = requested_storage_buffer ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 
@@ -514,6 +566,12 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	}
 
 	mesh->material_cache.clear();
+
+	if (!p_surface.cluster_info.is_empty()) {
+		const Ref<ClusterLODPages> pages = cluster_pages_pending;
+		cluster_pages_pending.unref();
+		_mesh_surface_set_cluster_lod(mesh, mesh->surface_count - 1, new_surface.cluster_indices, new_surface.cluster_info, new_surface.cluster_bounds, pages.is_valid() ? nullptr : &new_surface, pages);
+	}
 }
 
 void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
@@ -547,6 +605,8 @@ void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 		RD::get_singleton()->free_rid(s.blend_shape_buffer);
 	}
 
+	_cluster_lod_free(s, false);
+
 	memdelete(p_mesh->surfaces[p_surface]);
 }
 
@@ -576,6 +636,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
 	ERR_FAIL_COND(mesh->surfaces[p_surface]->vertex_buffer.is_null());
+	ERR_FAIL_COND_MSG(mesh->surfaces[p_surface]->cluster_lod && mesh->surfaces[p_surface]->cluster_lod->stream, "A streamed cluster LOD surface cannot be updated.");
 
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
@@ -589,6 +650,7 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
 	ERR_FAIL_COND(mesh->surfaces[p_surface]->attribute_buffer.is_null());
+	ERR_FAIL_COND_MSG(mesh->surfaces[p_surface]->cluster_lod && mesh->surfaces[p_surface]->cluster_lod->stream, "A streamed cluster LOD surface cannot be updated.");
 
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
@@ -615,6 +677,7 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
 	ERR_FAIL_COND(mesh->surfaces[p_surface]->index_buffer.is_null());
+	ERR_FAIL_COND_MSG(mesh->surfaces[p_surface]->cluster_lod && mesh->surfaces[p_surface]->cluster_lod->stream, "A streamed cluster LOD surface cannot be updated.");
 
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
@@ -668,12 +731,215 @@ RID MeshStorage::mesh_surface_get_material(RID p_mesh, int p_surface) const {
 	return mesh->surfaces[p_surface]->material;
 }
 
+void MeshStorage::mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds) {
+	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+	ERR_FAIL_NULL(mesh);
+	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
+	_mesh_surface_set_cluster_lod(mesh, p_surface, p_indices, p_cluster_info, p_cluster_bounds, nullptr);
+}
+
+void MeshStorage::_cluster_lod_free(Mesh::Surface &s, bool p_restore, const RenderingServerTypes::SurfaceData *p_data) {
+	if (!s.cluster_lod) {
+		return;
+	}
+	_cluster_stream_free(s, p_restore, p_data);
+	RD::get_singleton()->free_rid(s.cluster_lod->index_buffer);
+	RD::get_singleton()->free_rid(s.cluster_lod->cluster_buffer);
+	if (s.cluster_lod->vertex_format_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(s.cluster_lod->vertex_format_buffer);
+	}
+	memdelete(s.cluster_lod);
+	s.cluster_lod = nullptr;
+}
+
+void MeshStorage::_cluster_lod_update_vertex_format(Mesh::Surface &s) {
+	if (!s.storage_buffers) {
+		return;
+	}
+	// Vertex format for storage reads (vb_fetch_inc.glsl): flags, position stride, normal offset and
+	// stride (in the vertex buffer), attribute stride, color / UV / UV2 offsets.
+	uint32_t offsets[RSE::ARRAY_MAX];
+	uint32_t vertex_stride, normal_stride, attrib_stride, skin_stride;
+	RS::get_singleton()->mesh_surface_make_offsets_from_format(s.format, s.vertex_count, s.index_count, offsets, vertex_stride, normal_stride, attrib_stride, skin_stride);
+	uint32_t f[8] = {};
+	f[0] = ((s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) ? 1 : 0) | ((s.format & RSE::ARRAY_FORMAT_NORMAL) ? 2 : 0) | ((s.format & RSE::ARRAY_FORMAT_TANGENT) ? 4 : 0) |
+			((s.format & RSE::ARRAY_FORMAT_COLOR) ? 8 : 0) | ((s.format & RSE::ARRAY_FORMAT_TEX_UV) ? 16 : 0) | ((s.format & RSE::ARRAY_FORMAT_TEX_UV2) ? 32 : 0) |
+			(s.storage_buffers ? 64 : 0);
+	f[1] = vertex_stride;
+	f[2] = vertex_stride * s.vertex_count;
+	f[3] = normal_stride;
+	f[4] = attrib_stride;
+	f[5] = offsets[RSE::ARRAY_COLOR];
+	f[6] = offsets[RSE::ARRAY_TEX_UV];
+	f[7] = offsets[RSE::ARRAY_TEX_UV2];
+	if (s.cluster_lod->vertex_format_buffer.is_valid()) {
+		RD::get_singleton()->buffer_update(s.cluster_lod->vertex_format_buffer, 0, sizeof(f), f);
+	} else {
+		s.cluster_lod->vertex_format_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(f), Span<uint8_t>(reinterpret_cast<const uint8_t *>(f), sizeof(f)));
+	}
+}
+
+bool MeshStorage::_cluster_stream_allowed(const Mesh *p_mesh, const Mesh::Surface &s) const {
+	// Only Forward+ draws clusters; MultiMesh and particles draw the surface itself.
+	return GLOBAL_GET("rendering/mesh_lod/cluster_lod/streaming") && OS::get_singleton()->get_current_rendering_method() == "forward_plus" && !p_mesh->cluster_stream_disabled &&
+			RD::get_singleton()->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT) && p_mesh->blend_shape_count == 0 && s.skin_buffer.is_null() && !(s.format & RSE::ARRAY_FORMAT_BONES) &&
+			s.primitive == RSE::PRIMITIVE_TRIANGLES;
+}
+
+void MeshStorage::_mesh_surface_set_cluster_lod(Mesh *mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds, const RenderingServerTypes::SurfaceData *p_original, const Ref<ClusterLODPages> &p_pages) {
+	Mesh::Surface &s = *mesh->surfaces[p_surface];
+
+	// A streamed surface's data is in its pages only: read it before its buffers are put back.
+	RenderingServerTypes::SurfaceData original;
+	if (!p_original && !p_pages.is_valid() && s.cluster_lod && s.cluster_lod->stream) {
+		original = _cluster_stream_rebuild(s);
+		p_original = &original;
+	}
+	_cluster_lod_free(s, true, p_original);
+
+	const int cluster_count = p_cluster_info.size() / 4;
+	if (cluster_count > 0) {
+		ERR_FAIL_COND_MSG(s.primitive != RSE::PRIMITIVE_TRIANGLES, "Cluster LOD needs a triangle surface.");
+		ERR_FAIL_COND(p_cluster_info.size() != cluster_count * 4 || p_cluster_bounds.size() != cluster_count * 16 || (p_indices.is_empty() && p_pages.is_null()));
+
+		// Per cluster 16 values: own sphere, parent sphere, normal cone (axis, cutoff), own error, parent error, first index, index count.
+		Vector<uint8_t> clusters;
+		clusters.resize(cluster_count * 16 * sizeof(float));
+		float *c = reinterpret_cast<float *>(clusters.ptrw());
+		const int32_t *info = p_cluster_info.ptr();
+		const float *b = p_cluster_bounds.ptr();
+
+		// Coarsest first (by parent error, descending): for a view, clusters whose parent error is below
+		// threshold * nearest distance can never be chosen, so only a prefix of the list is tested.
+		struct ParentErrorGreater {
+			const float *bounds;
+			bool operator()(int a, int b) const { return bounds[a * 16 + 9] > bounds[b * 16 + 9]; }
+		};
+		LocalVector<int> order;
+		order.resize(cluster_count);
+		for (int i = 0; i < cluster_count; i++) {
+			order[i] = i;
+		}
+		SortArray<int, ParentErrorGreater> sorter;
+		sorter.compare.bounds = b;
+		sorter.sort(order.ptr(), cluster_count);
+		Vector<float> parent_errors;
+		parent_errors.resize(cluster_count);
+		AABB sphere_bounds; // Encloses every cluster's own and parent sphere.
+
+		for (int j = 0; j < cluster_count; j++) {
+			const int i = order[j];
+			parent_errors.write[j] = b[i * 16 + 9];
+			const int32_t *ci = info + i * 4;
+			const float *cb = b + i * 16;
+			for (int k = 0; k < 2; k++) {
+				const float *sphere = cb + k * 5;
+				const AABB box(Vector3(sphere[0], sphere[1], sphere[2]) - Vector3(sphere[3], sphere[3], sphere[3]), Vector3(sphere[3], sphere[3], sphere[3]) * 2.0);
+				if (j == 0 && k == 0) {
+					sphere_bounds = box;
+				} else {
+					sphere_bounds.merge_with(box);
+				}
+			}
+			ERR_FAIL_COND(ci[0] < 0 || ci[1] < 0 || (p_pages.is_null() && ci[0] + ci[1] > p_indices.size()));
+			float *o = c + j * 16;
+			o[0] = cb[0];
+			o[1] = cb[1];
+			o[2] = cb[2];
+			o[3] = cb[3];
+			o[4] = cb[5];
+			o[5] = cb[6];
+			o[6] = cb[7];
+			o[7] = cb[8];
+			// Godot's front faces are clockwise, the cone was computed from counter-clockwise normals.
+			o[8] = -cb[10];
+			o[9] = -cb[11];
+			o[10] = -cb[12];
+			o[11] = cb[13];
+			o[12] = cb[4];
+			o[13] = cb[9];
+			memcpy(&o[14], &ci[0], sizeof(int32_t));
+			memcpy(&o[15], &ci[1], sizeof(int32_t));
+		}
+		for (int i = 0; i < p_indices.size(); i++) {
+			ERR_FAIL_COND_MSG((uint32_t)p_indices[i] >= s.vertex_count, "Cluster LOD index out of the surface's vertices.");
+		}
+
+		if (!s.storage_buffers && s.skin_buffer.is_null()) {
+			// Set after the surface was created: recreate its buffers as storage capable (the vertex arrays
+			// depending on them are freed with them and rebuilt on demand).
+			RID *buffers[2] = { &s.vertex_buffer, &s.attribute_buffer };
+			for (RID *buffer : buffers) {
+				if (buffer->is_valid()) {
+					const Vector<uint8_t> data = RD::get_singleton()->buffer_get_data(*buffer);
+					RD::get_singleton()->free_rid(*buffer);
+					*buffer = RD::get_singleton()->vertex_buffer_create(data.size(), data, RD::BUFFER_CREATION_AS_STORAGE_BIT);
+				}
+			}
+			s.version_lock.lock();
+			if (s.versions) {
+				memfree(s.versions);
+				s.versions = nullptr;
+				s.version_count = 0;
+			}
+			s.version_lock.unlock();
+			s.storage_buffers = true;
+		}
+
+		// Large static surfaces stream their clusters by pages: from their page file, or else paged in RAM.
+		Ref<ClusterLODPages> pages = p_pages;
+		if (pages.is_null() && _cluster_stream_allowed(mesh, s) && s.vertex_buffer.is_valid() &&
+				uint64_t(s.vertex_buffer_size) + s.attribute_buffer_size + uint64_t(p_indices.size()) * sizeof(int32_t) >= ClusterLODPages::MIN_BYTES) {
+			RenderingServerTypes::SurfaceData data = p_original ? *p_original : _mesh_surface_get_data(s);
+			data.cluster_indices = p_indices;
+			data.cluster_info = p_cluster_info;
+			data.cluster_bounds = p_cluster_bounds;
+			Vector<uint8_t> bytes;
+			if (ClusterLODPages::build(data, bytes) == OK) {
+				pages.instantiate();
+				if (pages->open_memory(bytes) != OK) {
+					pages.unref();
+				}
+			}
+		}
+
+		s.cluster_lod = memnew(Mesh::Surface::ClusterLOD);
+		s.cluster_lod->cluster_count = cluster_count;
+		s.cluster_lod->parent_errors = parent_errors;
+		s.cluster_lod->sphere_bounds = sphere_bounds;
+		s.cluster_lod->info = p_cluster_info;
+		s.cluster_lod->bounds = p_cluster_bounds;
+
+		const bool streamed = pages.is_valid() && _cluster_stream_setup(mesh, s, pages, order, clusters);
+		if (!streamed) {
+			if (p_indices.is_empty()) {
+				// A paged surface that could not stream: nothing to draw from.
+				memdelete(s.cluster_lod);
+				s.cluster_lod = nullptr;
+				ERR_FAIL_MSG("Cluster LOD streaming of a paged surface failed.");
+			}
+			s.cluster_lod->index_buffer = RD::get_singleton()->index_buffer_create(p_indices.size(), RD::INDEX_BUFFER_FORMAT_UINT32, Span<uint8_t>(reinterpret_cast<const uint8_t *>(p_indices.ptr()), p_indices.size() * sizeof(int32_t)), false, RD::BUFFER_CREATION_AS_STORAGE_BIT);
+			s.cluster_lod->index_array = RD::get_singleton()->index_array_create(s.cluster_lod->index_buffer, 0, p_indices.size());
+		}
+		_cluster_lod_update_vertex_format(s);
+		s.cluster_lod->cluster_buffer = RD::get_singleton()->storage_buffer_create(clusters.size(), clusters);
+	}
+
+	mesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MESH);
+}
+
 RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int p_surface) const {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL_V(mesh, RenderingServerTypes::SurfaceData());
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RenderingServerTypes::SurfaceData());
+	return _mesh_surface_get_data(*mesh->surfaces[p_surface]);
+}
 
-	Mesh::Surface &s = *mesh->surfaces[p_surface];
+RenderingServerTypes::SurfaceData MeshStorage::_mesh_surface_get_data(const Mesh::Surface &s) const {
+
+	if (s.cluster_lod && s.cluster_lod->stream) {
+		return _cluster_stream_rebuild(s); // The GPU only has the resident pages.
+	}
 
 	RenderingServerTypes::SurfaceData sd;
 	sd.format = s.format;
@@ -711,6 +977,14 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 
 	if (s.blend_shape_buffer.is_valid()) {
 		sd.blend_shape_data = RD::get_singleton()->buffer_get_data(s.blend_shape_buffer);
+	}
+
+	if (s.cluster_lod) {
+		Vector<uint8_t> indices = RD::get_singleton()->buffer_get_data(s.cluster_lod->index_buffer);
+		sd.cluster_indices.resize(indices.size() / sizeof(int32_t));
+		memcpy(sd.cluster_indices.ptrw(), indices.ptr(), sd.cluster_indices.size() * sizeof(int32_t));
+		sd.cluster_info = s.cluster_lod->info;
+		sd.cluster_bounds = s.cluster_lod->bounds;
 	}
 
 	return sd;
@@ -1729,6 +2003,9 @@ void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
 		return;
 	}
 	multimesh->mesh = p_mesh;
+	if (p_mesh.is_valid()) {
+		mesh_cluster_lod_disable_streaming(p_mesh); // Before the indirect commands take its index counts.
+	}
 
 	if (multimesh->indirect) {
 		ERR_FAIL_COND(p_mesh.is_null());

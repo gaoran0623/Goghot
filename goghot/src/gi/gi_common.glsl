@@ -53,9 +53,17 @@ layout(set = 0, binding = 0, std140) uniform Frame {
 	ivec4 ao_grid; // short-range AO: xy half resolution size, z enabled (tier A), w launch index where AO rays start
 	vec4 ao_params; // x strength (0 = off), y ray length in probe spacings, z stable frames, w max history frames
 	vec4 filter_params; // x: firefly_clamp (probe radiance above this x the 3x3 median is dropped, 0 = off),
-	// y: ReSTIR active (tier A), z: ReSTIR history cap (x candidates per reservoir per frame)
+	// y: ReSTIR active (tier A), z: ReSTIR history cap (x candidates per reservoir per frame),
+	// w: ReSTIR spatial reuse active
+	ivec4 nee_params; // x: emissive light sampling active (tier A, emitters present), y: samples per probe
 }
 fr;
+
+// Emissive light samples of the probes, in the ray hit record buffer after the rays' records: 2 vec4 per
+// sample (rgb: radiance / pdf, MIS weighted, w 1 = valid; view-space direction).
+uint nee_record(uint probe, uint s) {
+	return (uint(fr.probe_grid.x * fr.probe_grid.y + fr.max_adaptive) * 32u + probe * uint(fr.nee_params.y) + s) * 2u;
+}
 
 // Sky radiance seen along world direction d: the SH sky when set (Panorama / Procedural skies), else
 // the uniform sky color. Low frequency on purpose: the sun is traced as a light, not as sky.
@@ -251,6 +259,36 @@ struct Reservoir {
 
 float luminance(vec3 c) {
 	return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Spatial reuse visibility ray (gi_restir_select.glsl -> world tracer, second launch -> gi_restir_resolve.glsl).
+struct VisRay {
+	vec4 o; // xyz world origin; w: ray length (< 0: no ray, 0: sky direction)
+	vec4 d; // xyz world direction; w: result (-1 not traced, 0 occluded, 1 visible)
+};
+
+// Target function of reservoir sample s seen from o_new (its W was relative to o_old): luminance x
+// cosine (0 when the reconnection is invalid), the direction from o_new, and the shift's Jacobian.
+float restir_target(Reservoir s, vec3 o_old, vec3 o_new, vec3 nw, out vec3 dw, out float jac) {
+	jac = 1.0;
+	bool ok = true;
+	if (s.rad.w > 1.5) {
+		dw = s.hit.xyz;
+	} else {
+		vec3 dn = s.hit.xyz - o_new;
+		vec3 dold = s.hit.xyz - o_old;
+		float dn2 = dot(dn, dn);
+		float do2 = dot(dold, dold);
+		ok = dn2 > 1e-8 && do2 > 1e-8;
+		dw = ok ? dn * inversesqrt(dn2) : nw;
+		float cn = dot(s.nrm.xyz, -dw);
+		float co = ok ? dot(s.nrm.xyz, -dold * inversesqrt(do2)) : 0.0;
+		ok = ok && cn > 0.0 && co > 0.0;
+		jac = ok ? (cn / co) * (do2 / dn2) : 0.0;
+		ok = ok && jac > 0.1 && jac < 10.0;
+	}
+	float cv = dot(dw, nw);
+	return (ok && cv > 0.0) ? luminance(s.rad.rgb) * cv : 0.0;
 }
 
 vec3 probe_ray_origin(Probe pr) {

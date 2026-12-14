@@ -446,6 +446,9 @@ void main() {
 		// Compute light from sky
 		vec3 gi_volume_uvw = (mat3(params.cam_rotation) * view_pos) / (2.0 * max(params.gi_volume_half_extent, 1e-6)) + 0.5;
 		if (params.gi_volume_half_extent > 0.0 && all(greaterThanEqual(gi_volume_uvw, vec3(0.0))) && all(lessThanEqual(gi_volume_uvw, vec3(1.0)))) {
+			// The texture is n x n x 2n: z < n all directions (used here), z >= n upper hemisphere.
+			float gi_n = float(textureSize(sampler3D(gi_volume_texture, linear_sampler), 0).z) * 0.5;
+			gi_volume_uvw.z = clamp(gi_volume_uvw.z * 0.5, 0.25 / gi_n, 0.5 - 0.25 / gi_n);
 			total_light += textureLod(sampler3D(gi_volume_texture, linear_sampler), gi_volume_uvw, 0.0).rgb * params.ambient_inject;
 		} else if (params.ambient_inject > 0.0) {
 			vec3 isotropic = vec3(0.0);

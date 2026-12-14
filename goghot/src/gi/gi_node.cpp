@@ -126,6 +126,36 @@ void PotatoEaterGI::_apply_project_settings() {
 			gi->set(name, ps->get_setting(key));
 		}
 	}
+	// Goghot histogram exposure: "goghot/exposure/enabled" turns it on for the Environment GI (registered
+	// with the GI effects, so it applies to the views that have Goghot GI enabled; turn the camera's own
+	// auto exposure off there), "goghot/exposure/<property>" overrides its properties.
+	if (exposure.is_valid()) {
+		TypedArray<Dictionary> eprops = exposure->get_property_list();
+		for (int i = 0; i < eprops.size(); i++) {
+			const String name = Dictionary(eprops[i])["name"];
+			const String key = "goghot/exposure/" + name;
+			if (!name.is_empty() && ps->has_setting(key)) {
+				exposure->set(name, ps->get_setting(key));
+			}
+		}
+	}
+	if (environment_mode) {
+		auto_exposure = ps->has_setting("goghot/exposure/enabled") && bool(ps->get_setting("goghot/exposure/enabled"));
+	}
+}
+
+// The exposure's absolute luminance curves need the camera's exposure normalization (color = cd/m2 * it);
+// only meaningful with physical light units (0 = unknown, the curves are off).
+void PotatoEaterGI::_feed_exposure() {
+	if (exposure.is_null()) {
+		return;
+	}
+	_update_units();
+	exposure->set_exposure_normalization(physical_units ? exposure_scale : 0.0f);
+}
+
+Ref<GoghotHistogramExposure> PotatoEaterGI::get_exposure() const {
+	return exposure;
 }
 
 void PotatoEaterGI::_on_settings_changed() {
@@ -371,16 +401,29 @@ Ref<Environment> PotatoEaterGI::_view_environment() const {
 }
 
 void PotatoEaterGI::_register_effects(bool p_register) {
-	if (p_register == effects_registered || gi.is_null()) {
+	const bool with_exposure = p_register && auto_exposure && exposure.is_valid();
+	if ((p_register == effects_registered && with_exposure == exposure_registered) || gi.is_null()) {
 		return;
 	}
 	TypedArray<RID> rids;
 	if (p_register) {
 		rids.push_back(gi->get_rid());
 		rids.push_back(capture->get_rid());
+		if (with_exposure) {
+			rids.push_back(exposure->get_rid());
+		}
 	}
-	RenderingServer::get_singleton()->goghot_gi_set_effects(rids);
+	RenderingServer *rs = RenderingServer::get_singleton();
+	rs->goghot_gi_set_effects(rids);
+	// The views that get our exposure skip the camera attributes' own auto exposure (engine patch; called
+	// dynamically so the extension also loads on an engine without it).
+	if (rs->has_method("goghot_gi_set_replaces_auto_exposure")) {
+		rs->call("goghot_gi_set_replaces_auto_exposure", with_exposure);
+	} else if (with_exposure) {
+		UtilityFunctions::push_warning("Goghot exposure: this engine cannot turn off the camera's own auto exposure; disable it in the CameraAttributes.");
+	}
 	effects_registered = p_register;
+	exposure_registered = with_exposure;
 }
 
 void PotatoEaterGI::set_environment_mode(bool p_enable) {
@@ -411,6 +454,7 @@ void PotatoEaterGI::_process_gi(double p_delta) {
 			gi->set_sky_energy(1.0f);
 			gi->set_sky_sh(sh);
 		}
+		_feed_exposure();
 		const uint64_t c0 = Time::get_singleton()->get_ticks_usec();
 		GoghotGIScene::_process(p_delta);
 		if (print_stats) {
@@ -444,6 +488,7 @@ void PotatoEaterGI::_process_gi(double p_delta) {
 		_attach();
 	}
 	_apply_quality();
+	_feed_exposure();
 	if (sky_from_environment && gi.is_valid()) {
 		Ref<Environment> env;
 		if (WorldEnvironment *we = Object::cast_to<WorldEnvironment>(holder)) {
@@ -549,6 +594,7 @@ void PotatoEaterGI::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_sky_from_environment", "enable"), &PotatoEaterGI::set_sky_from_environment);
 	ClassDB::bind_method(D_METHOD("get_sky_from_environment"), &PotatoEaterGI::get_sky_from_environment);
 	ClassDB::bind_method(D_METHOD("get_effect"), &PotatoEaterGI::get_effect);
+	ClassDB::bind_method(D_METHOD("get_exposure"), &PotatoEaterGI::get_exposure);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enabled"), "set_enabled", "is_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "quality", PROPERTY_HINT_ENUM, "Low,Medium,High,Ultra"), "set_quality", "get_quality");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "tracer", PROPERTY_HINT_ENUM, "Auto,A Hardware RT,B Voxels,C Screen Only"), "set_tracer", "get_tracer");

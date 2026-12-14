@@ -62,6 +62,11 @@ struct Mesh {
 		RSE::PrimitiveType primitive = RSE::PRIMITIVE_POINTS;
 		uint64_t format = 0;
 
+		// Cluster LOD hierarchy: not drawn by this renderer, only kept so the mesh saves with it.
+		Vector<int32_t> cluster_indices;
+		Vector<int32_t> cluster_info;
+		Vector<float> cluster_bounds;
+
 		GLuint vertex_buffer = 0;
 		GLuint attribute_buffer = 0;
 		GLuint skin_buffer = 0;
@@ -319,6 +324,7 @@ public:
 
 	virtual void mesh_surface_set_material(RID p_mesh, int p_surface, RID p_material) override;
 	virtual RID mesh_surface_get_material(RID p_mesh, int p_surface) const override;
+	virtual void mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds) override;
 
 	virtual RenderingServerTypes::SurfaceData mesh_get_surface(RID p_mesh, int p_surface) const override;
 

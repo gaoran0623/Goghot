@@ -5,7 +5,8 @@ layout(location = 0) rayPayloadInEXT HitPayload hit;
 hitAttributeEXT vec2 bary;
 
 void main() {
-	Geo g = geos[uint(gl_InstanceCustomIndexEXT) + uint(gl_GeometryIndexEXT)];
+	uint row = uint(gl_InstanceCustomIndexEXT) + uint(gl_GeometryIndexEXT);
+	Geo g = geos[row];
 	uint base = g.index_base + uint(gl_PrimitiveID) * 3u;
 	uint i0 = indices[base] + g.vertex_base;
 	uint i1 = indices[base + 1u] + g.vertex_base;
@@ -26,4 +27,7 @@ void main() {
 		hit.emission = g.emission_multiply != 0u ? g.emission.rgb * et : g.emission.rgb + et * g.emission_energy;
 	}
 	hit.backface = back ? 1.0 : 0.0;
+	// Light sampling pdf of this point (solid angle): area density * t^2 / cos (gi_rt_raygen.glsl MIS).
+	hit.light_pdf = em_density[row] * gl_HitTEXT * gl_HitTEXT / max(abs(dot(n, gl_WorldRayDirectionEXT)), 1e-4);
+	hit.two_sided = g.albedo.w;
 }

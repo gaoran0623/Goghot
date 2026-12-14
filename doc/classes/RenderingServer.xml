@@ -2728,6 +2728,17 @@
 				Removes the surface at the given index from the Mesh, shifting surfaces with higher index down by one.
 			</description>
 		</method>
+		<method name="mesh_surface_set_cluster_lod">
+			<return type="void" />
+			<param index="0" name="mesh" type="RID" />
+			<param index="1" name="surface" type="int" />
+			<param index="2" name="indices" type="PackedInt32Array" />
+			<param index="3" name="cluster_info" type="PackedInt32Array" />
+			<param index="4" name="cluster_bounds" type="PackedFloat32Array" />
+			<description>
+				Sets a cluster LOD hierarchy for the surface (see [code]MeshClusterLOD[/code]): the indices of all clusters, 4 values per cluster in [param cluster_info] (first index, index count, level, group) and 16 in [param cluster_bounds]. The Forward+ renderer then draws a per-instance cut of the hierarchy picked on the GPU instead of the surface's indices. Empty arrays remove it.
+			</description>
+		</method>
 		<method name="mesh_surface_set_material">
 			<return type="void" />
 			<param index="0" name="mesh" type="RID" />

@@ -1965,6 +1965,16 @@ static RenderingServerTypes::SurfaceData _dict_to_surf(const Dictionary &p_dicti
 		sd.uv_scale = p_dictionary["uv_scale"];
 	}
 
+	if (p_dictionary.has("cluster_lod")) {
+		// As ArrayMesh stores it: cluster indices, info, bounds (see MeshClusterLOD).
+		Array cluster_lod = p_dictionary["cluster_lod"];
+		if (cluster_lod.size() == 3) {
+			sd.cluster_indices = PackedInt32Array(cluster_lod[0]);
+			sd.cluster_info = PackedInt32Array(cluster_lod[1]);
+			sd.cluster_bounds = PackedFloat32Array(cluster_lod[2]);
+		}
+	}
+
 	if (p_dictionary.has("lods")) {
 		Array lods = p_dictionary["lods"];
 		for (int i = 0; i < lods.size(); i++) {
@@ -2036,6 +2046,14 @@ Dictionary RenderingServer::_mesh_get_surface(RID p_mesh, int p_idx) {
 			lods.push_back(ld);
 		}
 		d["lods"] = lods;
+	}
+
+	if (sd.cluster_info.size()) {
+		Array cluster_lod;
+		cluster_lod.push_back(PackedInt32Array(sd.cluster_indices));
+		cluster_lod.push_back(PackedInt32Array(sd.cluster_info));
+		cluster_lod.push_back(PackedFloat32Array(sd.cluster_bounds));
+		d["cluster_lod"] = cluster_lod;
 	}
 
 	if (sd.bone_aabbs.size()) {
@@ -2384,6 +2402,7 @@ void RenderingServer::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("mesh_surface_set_material", "mesh", "surface", "material"), &RenderingServer::mesh_surface_set_material);
 	ClassDB::bind_method(D_METHOD("mesh_surface_get_material", "mesh", "surface"), &RenderingServer::mesh_surface_get_material);
+	ClassDB::bind_method(D_METHOD("mesh_surface_set_cluster_lod", "mesh", "surface", "indices", "cluster_info", "cluster_bounds"), &RenderingServer::mesh_surface_set_cluster_lod);
 	ClassDB::bind_method(D_METHOD("mesh_get_surface", "mesh", "surface"), &RenderingServer::_mesh_get_surface);
 	ClassDB::bind_method(D_METHOD("mesh_surface_get_arrays", "mesh", "surface"), &RenderingServer::mesh_surface_get_arrays);
 	ClassDB::bind_method(D_METHOD("mesh_surface_get_blend_shape_arrays", "mesh", "surface"), &RenderingServer::mesh_surface_get_blend_shape_arrays);
@@ -3119,6 +3138,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_get_goghot_gi_enabled", "env"), &RenderingServer::environment_get_goghot_gi_enabled);
 	ClassDB::bind_method(D_METHOD("environment_get_goghot_gi_quality", "env"), &RenderingServer::environment_get_goghot_gi_quality);
 	ClassDB::bind_method(D_METHOD("goghot_gi_set_effects", "effects"), &RenderingServer::_goghot_gi_set_effects);
+	ClassDB::bind_method(D_METHOD("goghot_gi_set_replaces_auto_exposure", "enable"), &RenderingServer::goghot_gi_set_replaces_auto_exposure);
 
 	ClassDB::bind_method(D_METHOD("environment_bake_panorama", "environment", "bake_irradiance", "size"), &RenderingServer::environment_bake_panorama);
 
@@ -3542,10 +3562,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_rendering_info", "info"), &RenderingServer::get_rendering_info);
 	ClassDB::bind_method(D_METHOD("get_video_adapter_name"), &RenderingServer::get_video_adapter_name);
 	ClassDB::bind_method(D_METHOD("get_video_adapter_vendor"), &RenderingServer::get_video_adapter_vendor);
-#ifdef RD_ENABLED
 	ClassDB::bind_method(D_METHOD("get_video_adapter_type"), &RenderingServer::get_video_adapter_type);
 	ClassDB::bind_method(D_METHOD("get_video_adapter_api_version"), &RenderingServer::get_video_adapter_api_version);
-#endif // RD_ENABLED
 
 	ClassDB::bind_method(D_METHOD("get_current_rendering_driver_name"), &RenderingServer::get_current_rendering_driver_name);
 	ClassDB::bind_method(D_METHOD("get_current_rendering_method"), &RenderingServer::get_current_rendering_method);
@@ -3711,6 +3729,11 @@ void RenderingServer::init() {
 
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/size", PROPERTY_HINT_RANGE, "256,16384"), 4096);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/size.mobile", 2048);
+	GLOBAL_DEF_RST("rendering/lights_and_shadows/directional_shadow/cache_far_cascades", true);
+	GLOBAL_DEF("rendering/mesh_lod/cluster_lod/deferred_lighting", true);
+	GLOBAL_DEF("rendering/mesh_lod/cluster_lod/visibility_buffer", false);
+	GLOBAL_DEF_RST("rendering/mesh_lod/cluster_lod/streaming", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/mesh_lod/cluster_lod/streaming_budget_mb", PROPERTY_HINT_RANGE, "64,16384,1,or_greater,suffix:MiB"), 1024);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile", 0);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/16_bits", true);

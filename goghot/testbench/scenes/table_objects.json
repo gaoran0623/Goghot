@@ -1,0 +1,352 @@
+{
+	"description": "Small curved objects on a table in a closed room lit by a window: curved surfaces next to flat ones, where the probe grid needs adaptive probes. Tests that their GI is smooth and stable.",
+	"sky": {
+		"color": [
+			0.35,
+			0.5,
+			0.8
+		]
+	},
+	"materials": {
+		"white": {
+			"albedo": [
+				0.7,
+				0.7,
+				0.7
+			]
+		},
+		"floor": {
+			"albedo": [
+				0.45,
+				0.3,
+				0.2
+			]
+		},
+		"table": {
+			"albedo": [
+				0.5,
+				0.32,
+				0.18
+			]
+		},
+		"cream": {
+			"albedo": [
+				0.85,
+				0.8,
+				0.7
+			]
+		},
+		"red": {
+			"albedo": [
+				0.6,
+				0.12,
+				0.08
+			]
+		}
+	},
+	"objects": [
+		{
+			"type": "box",
+			"center": [
+				0,
+				-0.1,
+				0
+			],
+			"size": [
+				6.4,
+				0.2,
+				6.4
+			],
+			"material": "floor"
+		},
+		{
+			"type": "box",
+			"center": [
+				0,
+				3.1,
+				0
+			],
+			"size": [
+				6.4,
+				0.2,
+				6.4
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				0,
+				1.5,
+				-3.1
+			],
+			"size": [
+				6.4,
+				3.0,
+				0.2
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				-3.1,
+				1.5,
+				0
+			],
+			"size": [
+				0.2,
+				3.0,
+				6.0
+			],
+			"material": "red"
+		},
+		{
+			"type": "box",
+			"center": [
+				0,
+				1.5,
+				3.1
+			],
+			"size": [
+				6.4,
+				3.0,
+				0.2
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				3.1,
+				0.5,
+				0
+			],
+			"size": [
+				0.2,
+				1.0,
+				6.0
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				3.1,
+				2.75,
+				0
+			],
+			"size": [
+				0.2,
+				0.5,
+				6.0
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				3.1,
+				1.75,
+				-2.0
+			],
+			"size": [
+				0.2,
+				1.5,
+				2.0
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				3.1,
+				1.75,
+				2.0
+			],
+			"size": [
+				0.2,
+				1.5,
+				2.0
+			],
+			"material": "white"
+		},
+		{
+			"type": "box",
+			"center": [
+				0,
+				0.75,
+				0
+			],
+			"size": [
+				2.4,
+				0.06,
+				1.0
+			],
+			"material": "table"
+		},
+		{
+			"type": "box",
+			"center": [
+				-1.1,
+				0.36,
+				-0.4
+			],
+			"size": [
+				0.08,
+				0.72,
+				0.08
+			],
+			"material": "table"
+		},
+		{
+			"type": "box",
+			"center": [
+				1.1,
+				0.36,
+				-0.4
+			],
+			"size": [
+				0.08,
+				0.72,
+				0.08
+			],
+			"material": "table"
+		},
+		{
+			"type": "box",
+			"center": [
+				-1.1,
+				0.36,
+				0.4
+			],
+			"size": [
+				0.08,
+				0.72,
+				0.08
+			],
+			"material": "table"
+		},
+		{
+			"type": "box",
+			"center": [
+				1.1,
+				0.36,
+				0.4
+			],
+			"size": [
+				0.08,
+				0.72,
+				0.08
+			],
+			"material": "table"
+		},
+		{
+			"type": "cylinder",
+			"center": [
+				-0.3,
+				0.88,
+				0.1
+			],
+			"size": [
+				0.16,
+				0.2
+			],
+			"material": "cream"
+		},
+		{
+			"type": "sphere",
+			"center": [
+				0.15,
+				0.86,
+				0.05
+			],
+			"size": 0.16,
+			"material": "cream"
+		},
+		{
+			"type": "cylinder",
+			"center": [
+				0.6,
+				0.8,
+				-0.15
+			],
+			"size": [
+				0.26,
+				0.04
+			],
+			"material": "cream"
+		},
+		{
+			"type": "sphere",
+			"center": [
+				-0.75,
+				0.84,
+				-0.2
+			],
+			"size": 0.12,
+			"material": "red"
+		},
+		{
+			"type": "cylinder",
+			"center": [
+				0.45,
+				0.93,
+				0.25
+			],
+			"size": [
+				0.1,
+				0.3
+			],
+			"material": "white"
+		}
+	],
+	"lights": [
+		{
+			"type": "sun",
+			"direction": [
+				-0.6,
+				-0.55,
+				-0.3
+			],
+			"color": [
+				1.0,
+				0.95,
+				0.85
+			],
+			"energy": 3.0
+		}
+	],
+	"camera": {
+		"fov_y": 40,
+		"hold_frames": 30,
+		"path": [
+			{
+				"position": [
+					0.3,
+					1.6,
+					1.9
+				],
+				"target": [
+					0.0,
+					0.85,
+					0.0
+				],
+				"frames": 0
+			},
+			{
+				"position": [
+					0.9,
+					1.5,
+					1.6
+				],
+				"target": [
+					0.0,
+					0.85,
+					0.0
+				],
+				"frames": 60
+			}
+		]
+	}
+}

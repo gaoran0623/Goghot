@@ -50,6 +50,8 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 		PASS_COPY,
 		PASS_AO_PREP,
 		PASS_AO_TEMPORAL,
+		PASS_RESTIR_SELECT,
+		PASS_RESTIR_RESOLVE,
 		PASS_MAX
 	};
 
@@ -75,10 +77,17 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	float firefly_ratio = 4.0f;
 	// Probe radiance above this multiple of the 3x3 median is dropped (rare slivers of a very bright sky; 0 = off).
 	float firefly_clamp = 128.0f;
+	// Emissive light sampling (tier A): each probe also samples NEE_SAMPLES points on emissive triangles
+	// (picked by power) with shadow rays, combined with the probe rays by multiple importance sampling.
+	// Small bright emitters (bulbs, LED strips) then light the scene without blotches.
+	static constexpr int NEE_SAMPLES = 8;
+	bool emissive_sampling = true;
 	// Probe level ReSTIR (tier A; goghot/docs/restir_gi_design.md): temporal reuse of probe ray samples.
 	// restir_history caps a reservoir's history at this many frames' worth of candidates.
 	bool restir = false;
 	float restir_history = 20.0f;
+	// ReSTIR spatial reuse (one neighbour reservoir per reservoir, visibility tested; a second ray launch).
+	bool restir_spatial = false;
 	// Short-range AO (tier A): strength (0 = off), ray length in probe spacings, history frames after which a
 	// texel traces one frame in four, history cap. Off by default: measured 2026-11-22 against Cycles it
 	// darkens contact areas the probes already darken (cornell_box FLIP 0.0547 -> 0.0621, indoor_window
@@ -99,8 +108,12 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	float cache_cell_scale = 0.02f;
 	int cache_max_frames = 1; // response (2026-11-19, 16 scenes): 1 follows light / scene changes fastest (dynamic ghost 0.108 -> 0.073 vs 4) at equal flicker; the cache is then a per-frame spatial average, multi-bounce still advances a bounce per frame
 	int cache_mature_frames = 8;
-	bool fog_gi = true; // feed volumetric fog (engine patch 3) when the environment has it enabled
+	// GI volume (engine patch 3): feeds volumetric fog and the indirect light of transparent surfaces (the
+	// screen GI buffers hold the GI of the opaque surface behind them). Half size = the fog length with
+	// volumetric fog, else gi_volume_extent.
+	bool fog_gi = true;
 	int fog_resolution = 32;
+	float gi_volume_extent = 32.0f;
 	int fog_rays_per_voxel = 4;
 	int fog_max_frames = 32;
 	bool reflections = true;
@@ -112,6 +125,7 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	int voxel_bounce_rays = 1; // measured: 4 doubles the cost for ~1% FLIP
 	int voxel_cache_max_frames = 4; // tier B: one bounce ray per voxel face; phase 7: 4 better than 8 in 12 of 16 scenes
 	int active_tier = TRACER_C;
+	bool world_rays_ready = false; // tier A traced this frame (trace_visibility)
 	float reflection_max_roughness = 0.7f;
 	int reflection_min_frames = 8; // measured: 4 flickers (2.1% of pixels), 12 lags
 	int reflection_max_frames = 32;
@@ -131,7 +145,7 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	godot::Vector<godot::RID> hzb_mips;
 	godot::RID probes, counter, adaptive_map, rays, radiance, filtered;
 	godot::RID ray_dirs, guide[2], guide_mapped; // see gi_ray_sample.glsl
-	godot::RID ray_hits, reservoirs[2]; // ReSTIR (gi_common.glsl)
+	godot::RID ray_hits, reservoirs[2], res_spatial, vis_rays; // ReSTIR (gi_common.glsl)
 	godot::RID sh, sh_filtered; // directional probes (SH_STRIDE vec4 per probe)
 	godot::RID ao_rays, ao_hist[2]; // short-range AO (half resolution)
 	godot::Vector2i ao_size;
@@ -194,6 +208,13 @@ public:
 	godot::Ref<GoghotGIColorCapture> create_color_capture();
 	void set_scene_snapshot(std::shared_ptr<const GISceneSnapshot> p_scene); // any thread
 	bool is_world_tracer_supported() const { return world.is_ready(); }
+	// Visibility rays for other effects (strand hair) against this view's hardware ray tracing scene, on the
+	// render thread after this effect ran (PRE_OPAQUE). p_vis_rays: VisRay entries (gi_common.glsl); d.w gets
+	// the fraction of light passed. Returns false (nothing traced) when the view has no tier A world tracer.
+	bool has_world_rays() const { return world_rays_ready; }
+	bool trace_visibility(const godot::RID &p_vis_rays, uint32_t p_count);
+	// Same for radiance rays (gi_rt_raygen.glsl radiance_ray): emission + direct + cached indirect at the hit, sky on a miss.
+	bool trace_radiance(const godot::RID &p_rays, uint32_t p_count);
 	void reset_history();
 
 #define GOGHOT_PROP(m_type, m_name)            \
@@ -215,8 +236,10 @@ public:
 	GOGHOT_PROP(bool, directional_probes)
 	GOGHOT_PROP(float, firefly_ratio)
 	GOGHOT_PROP(float, firefly_clamp)
+	GOGHOT_PROP(bool, emissive_sampling)
 	GOGHOT_PROP(bool, restir)
 	GOGHOT_PROP(float, restir_history)
+	GOGHOT_PROP(bool, restir_spatial)
 	GOGHOT_PROP(float, short_range_ao)
 	GOGHOT_PROP(float, ao_radius)
 	GOGHOT_PROP(int, ao_stable_frames)
@@ -234,6 +257,7 @@ public:
 	GOGHOT_PROP(int, cache_mature_frames)
 	GOGHOT_PROP(bool, fog_gi)
 	GOGHOT_PROP(int, fog_resolution)
+	GOGHOT_PROP(float, gi_volume_extent)
 	GOGHOT_PROP(int, fog_rays_per_voxel)
 	GOGHOT_PROP(int, fog_max_frames)
 	GOGHOT_PROP(bool, reflections)

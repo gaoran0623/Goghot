@@ -1,6 +1,6 @@
 // Reflection resolve, full resolution: weighted 3x3 gather of the half-resolution reflection samples
 // (plane / normal / roughness similarity), temporal accumulation (history length grows with
-// roughness), and the rough fallback: towards refl_params.x the result blends into the probe GI
+// roughness), firefly suppression, and the rough fallback: towards refl_params.x the result blends into the probe GI
 // (diffuse irradiance / PI is the limit of a fully rough lobe), beyond it the probe GI is used.
 // Writes rbgi/reflection (rgb prefiltered incident radiance, alpha 1 = replace the engine's).
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -20,6 +20,10 @@ layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D reflect
 
 float decode_roughness(float w) {
 	return (w > 0.5 ? 1.0 - w : w) * (255.0 / 127.0);
+}
+
+float lum(vec3 c) {
+	return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
 void main() {
@@ -46,7 +50,12 @@ void main() {
 	vec3 p = view_from_depth(uv, depth);
 	vec3 n = decode_normal(nr);
 
-	// Spatial gather over the 3x3 half resolution neighbourhood.
+	// Spatial gather over the 3x3 half resolution neighbourhood. Samples are weighted by
+	// 1 / (1 + luminance / 4 ref) (Karis), ref = the diffuse GI here (the mean incident radiance): a ray
+	// that finds a small, very bright emitter (a bulb) once among many counts little instead of leaving
+	// a speckle that the temporal average cannot remove. Equal samples keep equal weights, so a coherent
+	// bright reflection (a mirror of a lamp) is not darkened.
+	float ref = max(lum(gi), 1e-4);
 	ivec2 q0 = pix / 2;
 	vec4 sum = vec4(0.0);
 	for (int y = -1; y <= 1; y++) {
@@ -66,6 +75,7 @@ void main() {
 			float w = plane_weight(p, n, spos) * pow(max(dot(n, decode_normal(snr)), 0.0), fr.refl_params.w);
 			w *= exp(-abs(decode_roughness(snr.w) - rough) * 10.0);
 			w *= exp(-dot(vec2(sp - pix), vec2(sp - pix)) / (2.0 * 4.0));
+			w /= 1.0 + lum(s.radiance.rgb) / (4.0 * ref);
 			sum += vec4(s.radiance.rgb, 1.0) * w;
 		}
 	}
@@ -86,6 +96,14 @@ void main() {
 			if (ok) {
 				float max_frames = mix(fr.refl_params.y, fr.refl_params.z, clamp(rough / max(rough_max, 1e-3), 0.0, 1.0));
 				if (cur.w > 0.0) {
+					// Fireflies left after the gather: once the history is established, a frame may
+					// raise it by at most firefly_ratio x (a light switched on still ramps up within a
+					// few frames).
+					float hl = lum(hist.rgb);
+					float cl = lum(cur.rgb);
+					if (fr.firefly_ratio > 0.0 && hist.a >= 4.0 && cl > (hl + ref) * fr.firefly_ratio) {
+						cur.rgb *= (hl + ref) * fr.firefly_ratio / cl;
+					}
 					float count = min(hist.a + 1.0, max_frames);
 					result = vec4(mix(hist.rgb, cur.rgb, 1.0 / count), count);
 				} else {

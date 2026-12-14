@@ -48,6 +48,7 @@
 #include "core/io/image_loader.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
+#include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/object/message_queue.h"
 #include "core/object/script_language.h"
@@ -5319,6 +5320,14 @@ void Main::cleanup(bool p_force) {
 	ResourceLoader::clear_translation_remaps();
 
 	WorkerThreadPool::get_singleton()->exit_languages_threads();
+
+	if (rendering_server && RenderingDevice::get_singleton()) {
+		// Pending asynchronous GPU downloads hold callbacks that are often script lambdas: run and release
+		// them while the scripting languages still exist (they were otherwise destroyed when the display
+		// server freed its screens, after GDScript was finished: a crash on quit).
+		RenderingServer::get_singleton()->call_on_render_thread(callable_mp(RenderingDevice::get_singleton(), &RenderingDevice::flush_async_requests));
+		RenderingServer::get_singleton()->sync();
+	}
 
 	ScriptServer::finish_languages();
 

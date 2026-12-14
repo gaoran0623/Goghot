@@ -174,6 +174,10 @@ bool GIWorldTracer::init(RenderingDevice *p_rd, const String &, const String &) 
 		Ref<RDTextureView> tv;
 		tv.instantiate();
 		white_texture = rd->texture_create(tf, tv, data);
+		PackedByteArray mode;
+		mode.resize(16);
+		mode.fill(0);
+		launch_mode_buffer = rd->storage_buffer_create(16, mode);
 		Ref<RDSamplerState> ss;
 		ss.instantiate();
 		ss->set_min_filter(RD::SAMPLER_FILTER_LINEAR);
@@ -281,7 +285,7 @@ void GIWorldTracer::free() {
 	_free_geometry();
 	_free_mesh_cache();
 	_free_voxel();
-	for (RID *r : { &tlas, &geo_buffer, &light_buffer, &cache, &cache_resolve_shader, &rt_shader, &shadow_miss_shader, &white_texture, &texture_sampler, &skin_normals_shader }) {
+	for (RID *r : { &tlas, &geo_buffer, &light_buffer, &em_buffer, &em_density_buffer, &cache, &cache_resolve_shader, &rt_shader, &shadow_miss_shader, &white_texture, &texture_sampler, &skin_normals_shader, &launch_mode_buffer }) {
 		if (r->is_valid()) {
 			rd->free_rid(*r); // shaders free their pipelines / SBT
 		}
@@ -290,7 +294,9 @@ void GIWorldTracer::free() {
 	rt_pipeline = RID();
 	hit_sbt = RID();
 	cache_resolve_pipeline = RID();
-	tlas_capacity = geo_capacity = light_capacity = 0;
+	tlas_capacity = geo_capacity = light_capacity = em_capacity = em_density_capacity = 0;
+	em_count = 0;
+	em_instances.clear();
 	ready = false;
 	rd = nullptr;
 }
@@ -442,7 +448,7 @@ void GIWorldTracer::_rebuild_geometry(const GISceneSnapshot &p_snap) {
 			for (const GIMeshCPU::Surface &s : m.surfaces) {
 				Ref<RDAccelerationStructureGeometry> g;
 				g.instantiate();
-				g->set_flags(RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT);
+				g->set_flags(RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT | RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT); // glass tints once
 				g->set_vertex_buffer(cm.vertex_buffer);
 				g->set_vertex_offset(s.vertex_base * 12);
 				g->set_vertex_count(s.vertex_count);
@@ -564,7 +570,7 @@ void GIWorldTracer::_update_deformed(const GISceneSnapshot &p_snap, bool p_rt) {
 				for (size_t s = 0; s < m.surfaces.size(); s++) {
 					Ref<RDAccelerationStructureGeometry> g;
 					g.instantiate();
-					g->set_flags(RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT);
+					g->set_flags(RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT | RD::ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT); // glass tints once
 					g->set_vertex_buffer(src[s]);
 					g->set_vertex_offset(0);
 					g->set_vertex_count(m.surfaces[s].vertex_count);
@@ -641,6 +647,13 @@ bool GIWorldTracer::update_scene(const GISceneSnapshot &p_snap, bool p_deformed,
 			deformed_count++;
 		}
 	}
+	uint64_t utris = 0, uverts = 0;
+	for (const auto &m : p_snap.meshes) {
+		utris += m->indices.size() / 3;
+		uverts += m->positions.size() / 3;
+	}
+	stats.unique_triangles = utris;
+	stats.unique_vertices = uverts;
 	stats.surfaces = surfaces;
 	stats.triangles = tris;
 	stats.deformed = deformed_count;
@@ -796,6 +809,7 @@ bool GIWorldTracer::_update_scene(const GISceneSnapshot &p_snap, bool p_deformed
 		stats.rows_ms = double(fph1 - ph0) / 1000.0;
 		stats.tlas_ms = double(Time::get_singleton()->get_ticks_usec() - fph1) / 1000.0;
 		_update_lights(p_snap);
+		_update_emissive(p_snap, false);
 		stats.rows_fast++;
 		return true;
 	}
@@ -862,12 +876,12 @@ bool GIWorldTracer::_update_scene(const GISceneSnapshot &p_snap, bool p_deformed
 			};
 			const uint32_t ti = slot_of(mat.albedo_texture);
 			const uint32_t ei = slot_of(mat.emission_texture);
-			alpha_tested = alpha_tested || (mat.alpha_scissor >= 0.0f && ti != 0xFFFFFFFFu) || mat.opacity < 1.0f;
+			alpha_tested = alpha_tested || (mat.alpha_scissor >= 0.0f && ti != 0xFFFFFFFFu) || mat.opacity < 1.0f || mat.front_only;
 			float scissor = ti != 0xFFFFFFFFu ? mat.alpha_scissor : -1.0f;
 			uint32_t scissor_bits;
 			memcpy(&scissor_bits, &scissor, 4);
 			rows.push_back({ index_bases[gi.mesh] + m.surfaces[s].index_base, vertex_base + m.surfaces[s].vertex_base, ti, scissor_bits,
-					{ mat.albedo.r, mat.albedo.g, mat.albedo.b, mat.double_sided ? 1.0f : 0.0f }, { mat.emission.r, mat.emission.g, mat.emission.b, 1.0f },
+					{ mat.albedo.r, mat.albedo.g, mat.albedo.b, mat.double_sided ? 1.0f : 0.0f }, { mat.emission.r, mat.emission.g, mat.emission.b, mat.front_only ? 2.0f : 1.0f },
 					ei, mat.emission_multiply ? 1u : 0u, mat.emission_energy, mat.opacity });
 			if (!rt && !gi.culled) {
 				VoxDraw vd;
@@ -934,13 +948,168 @@ bool GIWorldTracer::_update_scene(const GISceneSnapshot &p_snap, bool p_deformed
 		geo_buffer = rd->storage_buffer_create(geo_capacity * sizeof(GeoRow));
 	}
 	rd->buffer_update(geo_buffer, 0, geo_bytes.size(), geo_bytes);
+	geo_rows = uint32_t(rows.size());
 
 	_update_lights(p_snap);
+	if (rt) {
+		_update_emissive(p_snap, true);
+	}
 	stats.upload_ms = double(Time::get_singleton()->get_ticks_usec() - ph2) / 1000.0;
 	return true;
 }
 
-void GIWorldTracer::trace(const RID &p_frame_ubo, const RID &p_probes, const RID &p_rays, const RID &p_counter, const RID &p_fog_rays, const RID &p_refl, const RID &p_ray_dirs, const RID &p_ao_rays, const RID &p_ray_hits, uint32_t p_ray_count) {
+// Luminance of a material's average emission (its texture's average when it has one).
+static float _emission_luminance(const GIMaterial &p_mat) {
+	Color e = p_mat.emission;
+	if (p_mat.emission_texture.is_valid()) {
+		e = p_mat.emission_multiply ? p_mat.emission * p_mat.emission_texture_average : p_mat.emission + p_mat.emission_texture_average * p_mat.emission_energy;
+	}
+	return MAX(0.0f, 0.2126f * e.r + 0.7152f * e.g + 0.0722f * e.b);
+}
+
+void GIWorldTracer::_update_emissive(const GISceneSnapshot &p_snap, bool p_full) {
+	if (p_full) {
+		em_instances.clear();
+		for (uint32_t k = 0; k < uint32_t(p_snap.instances.size()); k++) {
+			const GIInstance &gi = p_snap.instances[k];
+			if (gi.culled || gi.deformed) {
+				continue; // deformed: the CPU positions are the rest pose
+			}
+			for (const GIMaterial &mat : *gi.materials) {
+				if (_emission_luminance(mat) > 0.0f) {
+					em_instances.push_back(k);
+					break;
+				}
+			}
+		}
+	}
+	uint64_t h = 1469598103934665603ull ^ em_instances.size();
+	for (uint32_t k : em_instances) {
+		float xf[12];
+		_pack_xform(p_snap.instances[k].xform, xf);
+		uint32_t bits[12];
+		memcpy(bits, xf, sizeof(xf));
+		for (uint32_t b : bits) {
+			h = (h ^ b) * 1099511628211ull;
+		}
+	}
+	if (!p_full && h == em_xform_hash && em_buffer.is_valid()) {
+		return;
+	}
+	em_xform_hash = h;
+
+	struct EmTri {
+		float p0[4]; // world vertex 0, w: CDF (inclusive)
+		float e1[4]; // edge to vertex 1 (or 2, swapped so that e1 x e2 faces the front), w: geo row bits
+		float e2[4]; // w: triangle index bits, bit 31: edges swapped
+	};
+	std::vector<EmTri> tris;
+	std::vector<float> density(MAX(geo_rows, 1u), 0.0f);
+	std::vector<std::pair<uint32_t, float>> row_lum;
+	double total = 0.0;
+	auto bits_of = [](uint32_t p_u) {
+		float f;
+		memcpy(&f, &p_u, 4);
+		return f;
+	};
+	for (uint32_t k : em_instances) {
+		if (k >= p_snap.instances.size() || k >= tlas_instances.size()) {
+			continue;
+		}
+		const GIInstance &gi = p_snap.instances[k];
+		const GIMeshCPU &m = *p_snap.meshes[gi.mesh];
+		const Basis nbasis = gi.xform.basis.inverse().transposed();
+		const uint32_t base_row = tlas_instances[k].id;
+		for (size_t s = 0; s < m.surfaces.size(); s++) {
+			const GIMaterial &mat = (*gi.materials)[s];
+			const float lum = _emission_luminance(mat) * (mat.double_sided ? 2.0f : 1.0f);
+			const uint32_t row = base_row + uint32_t(s);
+			if (!(lum > 0.0f) || row >= geo_rows) {
+				continue;
+			}
+			row_lum.push_back({ row, lum });
+			const GIMeshCPU::Surface &surf = m.surfaces[s];
+			for (uint32_t t = 0; t + 2 < surf.index_count && tris.size() < EM_MAX_TRIANGLES; t += 3) {
+				uint32_t v[3];
+				Vector3 p[3];
+				Vector3 nsum;
+				for (int c = 0; c < 3; c++) {
+					v[c] = surf.vertex_base + m.indices[surf.index_base + t + c];
+					p[c] = gi.xform.xform(Vector3(m.positions[v[c] * 3], m.positions[v[c] * 3 + 1], m.positions[v[c] * 3 + 2]));
+					nsum += Vector3(m.normals[v[c] * 4], m.normals[v[c] * 4 + 1], m.normals[v[c] * 4 + 2]);
+				}
+				Vector3 e1 = p[1] - p[0];
+				Vector3 e2 = p[2] - p[0];
+				const Vector3 cr = e1.cross(e2);
+				const float area = 0.5f * cr.length();
+				if (!(area > 1e-12f)) {
+					continue;
+				}
+				uint32_t tri = t / 3;
+				if (cr.dot(nbasis.xform(nsum)) < 0.0f) {
+					SWAP(e1, e2);
+					tri |= 0x80000000u;
+				}
+				total += double(area) * double(lum);
+				tris.push_back({ { p[0].x, p[0].y, p[0].z, float(total) }, { e1.x, e1.y, e1.z, bits_of(row) }, { e2.x, e2.y, e2.z, bits_of(tri) } });
+			}
+		}
+	}
+	em_count = total > 0.0 ? uint32_t(tris.size()) : 0u;
+	if (em_count > 0) {
+		for (EmTri &e : tris) {
+			e.p0[3] = float(double(e.p0[3]) / total);
+		}
+		tris.back().p0[3] = 1.0f;
+		for (const std::pair<uint32_t, float> &rl : row_lum) {
+			density[rl.first] = float(double(rl.second) / total);
+		}
+	}
+	PackedByteArray head;
+	head.resize(16);
+	head.fill(0);
+	head.encode_u32(0, em_count);
+	head.encode_float(4, float(total));
+	PackedByteArray tb = bytes_of(tris);
+	const uint32_t need = MAX(em_count, 1u);
+	if (!em_buffer.is_valid() || need > em_capacity) {
+		if (em_buffer.is_valid()) {
+			rd->free_rid(em_buffer);
+		}
+		em_capacity = MAX(need * 2, 64u);
+		em_buffer = rd->storage_buffer_create(16 + uint64_t(em_capacity) * sizeof(EmTri));
+	}
+	rd->buffer_update(em_buffer, 0, 16, head);
+	if (em_count > 0) {
+		rd->buffer_update(em_buffer, 16, tb.size(), tb);
+	}
+	if (!em_density_buffer.is_valid() || density.size() > em_density_capacity) {
+		if (em_density_buffer.is_valid()) {
+			rd->free_rid(em_density_buffer);
+		}
+		em_density_capacity = uint32_t(MAX(density.size() * 2, size_t(64)));
+		em_density_buffer = rd->storage_buffer_create(uint64_t(em_density_capacity) * 4);
+	}
+	PackedByteArray db = bytes_of(density);
+	rd->buffer_update(em_density_buffer, 0, db.size(), db);
+}
+
+void GIWorldTracer::trace(const RID &p_frame_ubo, const RID &p_probes, const RID &p_rays, const RID &p_counter, const RID &p_fog_rays, const RID &p_refl, const RID &p_ray_dirs, const RID &p_ao_rays, const RID &p_ray_hits, const RID &p_vis_rays, uint32_t p_ray_count, uint32_t p_mode) {
+	if (!em_buffer.is_valid()) { // no scene rows yet: an empty emissive list
+		PackedByteArray z;
+		z.resize(16 + 48);
+		z.fill(0);
+		em_buffer = rd->storage_buffer_create(z.size(), z);
+		em_capacity = 1;
+		em_count = 0;
+	}
+	if (!em_density_buffer.is_valid()) {
+		PackedByteArray z;
+		z.resize(64 * 4);
+		z.fill(0);
+		em_density_buffer = rd->storage_buffer_create(z.size(), z);
+		em_density_capacity = 64;
+	}
 	TypedArray<RDUniform> us;
 	us.push_back(uni(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p_frame_ubo));
 	us.push_back(uni(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 1, tlas));
@@ -969,6 +1138,15 @@ void GIWorldTracer::trace(const RID &p_frame_ubo, const RID &p_probes, const RID
 	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, p_ray_dirs));
 	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, p_ao_rays));
 	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, p_ray_hits));
+	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_vis_rays));
+	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, launch_mode_buffer));
+	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, em_buffer));
+	us.push_back(uni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, em_density_buffer));
+	PackedByteArray mode;
+	mode.resize(16);
+	mode.fill(0);
+	mode.encode_u32(0, p_mode); // raygen: 0 main launch, 1 ReSTIR spatial visibility rays, 2 visibility fraction, 3 radiance
+	rd->buffer_update(launch_mode_buffer, 0, 16, mode);
 	RID uset = UniformSetCacheRD::get_cache(rt_shader, 0, us);
 	const int64_t list = rd->raytracing_list_begin();
 	rd->raytracing_list_bind_raytracing_pipeline(list, rt_pipeline);

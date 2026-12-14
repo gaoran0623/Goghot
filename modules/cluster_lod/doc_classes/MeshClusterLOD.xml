@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="MeshClusterLOD" inherits="Resource" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
+	<brief_description>
+		Cluster LOD hierarchy of a mesh surface (virtual geometry).
+	</brief_description>
+	<description>
+		Splits a mesh surface into small clusters and builds coarser levels by simplifying groups of neighboring clusters with their shared border locked. A cut through the hierarchy ([method get_cut]) picks, for each part of the surface, the coarsest cluster whose error is small enough for the view; neighboring clusters of different levels always meet without cracks. All levels index the surface's own vertex array.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="apply" qualifiers="const">
+			<return type="void" />
+			<param index="0" name="mesh" type="Mesh" />
+			<description>
+				Hands the hierarchy to the renderer for [member surface] of [param mesh]. The Forward+ renderer then draws, for every instance of the mesh, the cut picked on the GPU for the camera (shadows use the same cut). The mesh must be the one the hierarchy was built from. Not saved with the mesh.
+			</description>
+		</method>
+		<method name="build" qualifiers="static">
+			<return type="MeshClusterLOD" />
+			<param index="0" name="mesh" type="Mesh" />
+			<param index="1" name="surface" type="int" />
+			<param index="2" name="max_triangles" type="int" default="128" />
+			<description>
+				Builds the hierarchy of a triangle surface of [param mesh]. Clusters have at most [param max_triangles] triangles.
+			</description>
+		</method>
+		<method name="count_open_edges" qualifiers="static">
+			<return type="int" />
+			<param index="0" name="vertices" type="PackedVector3Array" />
+			<param index="1" name="indices" type="PackedInt32Array" />
+			<description>
+				Returns the number of edges used by only one triangle, treating vertices at the same position as one. Comparing a cut with the full surface shows whether the cut has cracks.
+			</description>
+		</method>
+		<method name="get_cluster_count" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the number of clusters in all levels.
+			</description>
+		</method>
+		<method name="get_cut" qualifiers="const">
+			<return type="PackedInt32Array" />
+			<param index="0" name="view_position" type="Vector3" />
+			<param index="1" name="threshold" type="float" />
+			<description>
+				Returns the triangle indices of the cut for a view at [param view_position] (in mesh space): each cluster is drawn when its simplification error divided by its distance is at most [param threshold] and its parent's is above it.
+			</description>
+		</method>
+		<method name="get_level_triangle_count" qualifiers="const">
+			<return type="int" />
+			<param index="0" name="level" type="int" />
+			<description>
+				Returns the number of triangles in the clusters of [param level] (0 is the full surface).
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="cluster_bounds" type="PackedFloat32Array" setter="set_cluster_bounds" getter="get_cluster_bounds" default="PackedFloat32Array()">
+			Per cluster, 16 floats: its sphere (center, radius), its error, its parent's sphere and error, its normal cone (axis, cutoff) and 2 unused.
+		</member>
+		<member name="cluster_info" type="PackedInt32Array" setter="set_cluster_info" getter="get_cluster_info" default="PackedInt32Array()">
+			Per cluster, 4 integers: first index in [member indices], index count, level and group (-1 for clusters that were not simplified further).
+		</member>
+		<member name="indices" type="PackedInt32Array" setter="set_indices" getter="get_indices" default="PackedInt32Array()">
+			Triangle indices of all clusters, into the surface's vertex array.
+		</member>
+		<member name="level_count" type="int" setter="set_level_count" getter="get_level_count" default="0">
+			Number of levels.
+		</member>
+		<member name="surface" type="int" setter="set_surface" getter="get_surface" default="0">
+			The mesh surface the hierarchy was built from.
+		</member>
+		<member name="vertex_count" type="int" setter="set_vertex_count" getter="get_vertex_count" default="0">
+			Vertex count of the surface it was built from.
+		</member>
+	</members>
+</class>

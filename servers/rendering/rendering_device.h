@@ -1570,6 +1570,8 @@ public:
 
 	void draw_list_draw(DrawListID p_list, bool p_use_indices, uint32_t p_instances = 1, uint32_t p_procedural_vertices = 0);
 	void draw_list_draw_indirect(DrawListID p_list, bool p_use_indices, RID p_buffer, uint32_t p_offset = 0, uint32_t p_draw_count = 1, uint32_t p_stride = 0);
+	// Indexed indirect draws whose count is read from p_count_buffer (at most p_max_draw_count). Needs SUPPORTS_DRAW_INDIRECT_COUNT.
+	void draw_list_draw_indexed_indirect_count(DrawListID p_list, RID p_buffer, uint32_t p_offset, RID p_count_buffer, uint32_t p_count_offset, uint32_t p_max_draw_count, uint32_t p_stride);
 
 	void draw_list_set_viewport(DrawListID p_list, const Rect2i &p_rect);
 	void draw_list_enable_scissor(DrawListID p_list, const Rect2 &p_rect);
@@ -1947,6 +1949,10 @@ public:
 
 	void submit();
 	void sync();
+	// Waits for all submitted GPU work and runs the callbacks of pending asynchronous buffer/texture
+	// downloads (and releases them). Main::cleanup calls it before the scripting languages are finished:
+	// those callbacks are often script lambdas, which must not be called or destroyed after that.
+	void flush_async_requests();
 
 	enum MemoryType {
 		MEMORY_TEXTURES,

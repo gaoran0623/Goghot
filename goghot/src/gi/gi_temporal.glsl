@@ -126,5 +126,7 @@ void main() {
 			ao = mix(1.0, acc.x / acc.y, fr.ao_params.x);
 		}
 	}
-	imageStore(ambient_out, pix, vec4(result.rgb * ao, 1.0));
+	// Alpha = 2 + view depth: Godot's opaque pass uses min(alpha, 1) as the GI weight; transparent surfaces
+	// read the depth of the opaque surface behind them (engine patch 24). Sky pixels keep 1 (no depth).
+	imageStore(ambient_out, pix, vec4(result.rgb * ao, 2.0 - p.z));
 }

@@ -60,6 +60,7 @@ private:
 
 	// Goghot GI: effects registered by the extension, added to every view whose environment enables it.
 	Vector<RID> goghot_gi_effects;
+	bool goghot_gi_replaces_auto_exposure = false;
 
 public:
 	static RendererCompositorStorage *get_singleton() { return singleton; }
@@ -104,6 +105,9 @@ public:
 
 	void goghot_gi_set_effects(const Vector<RID> &p_effects) { goghot_gi_effects = p_effects; }
 	bool has_goghot_gi_effects() const { return !goghot_gi_effects.is_empty(); }
+	// The Goghot GI effects include an auto exposure: views that get them skip the camera's own auto exposure.
+	void goghot_gi_set_replaces_auto_exposure(bool p_enable) { goghot_gi_replaces_auto_exposure = p_enable; }
+	bool get_goghot_gi_replaces_auto_exposure() const { return goghot_gi_replaces_auto_exposure; }
 	// The effects of a view: its compositor's (p_compositor may be invalid), then the Goghot GI effects when
 	// its environment enables Goghot GI (p_goghot_gi).
 	Vector<RID> get_view_effects(RID p_compositor, bool p_goghot_gi, RSE::CompositorEffectCallbackType p_callback_type, bool p_enabled_only = true) const;

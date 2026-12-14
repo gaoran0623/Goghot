@@ -107,6 +107,14 @@ struct SurfaceData {
 
 	Vector4 uv_scale;
 
+	// Cluster LOD hierarchy (optional, see RenderingServer::mesh_surface_set_cluster_lod).
+	Vector<int32_t> cluster_indices;
+	Vector<int32_t> cluster_info;
+	Vector<float> cluster_bounds;
+	// Paged form of the surface in a file (ClusterLODPages, written at import): the vertex, attribute and index
+	// data, mesh LODs and cluster indices are read from it instead (they are empty here).
+	String cluster_pages_path;
+
 	RID material;
 };
 

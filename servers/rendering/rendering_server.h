@@ -35,11 +35,9 @@
 #include "core/variant/typed_array.h"
 #include "core/variant/variant.h"
 #include "servers/display/display_server_enums.h"
+#include "servers/rendering/rendering_device_enums.h"
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/rendering_server_types.h"
-#ifdef RD_ENABLED
-#include "servers/rendering/rendering_device_enums.h"
-#endif
 
 namespace Geometry3D {
 struct MeshData;
@@ -231,6 +229,7 @@ public:
 
 	virtual void mesh_surface_set_material(RID p_mesh, int p_surface, RID p_material) = 0;
 	virtual RID mesh_surface_get_material(RID p_mesh, int p_surface) const = 0;
+	virtual void mesh_surface_set_cluster_lod(RID p_mesh, int p_surface, const Vector<int32_t> &p_indices, const Vector<int32_t> &p_cluster_info, const Vector<float> &p_cluster_bounds) = 0;
 
 	virtual RenderingServerTypes::SurfaceData mesh_get_surface(RID p_mesh, int p_surface) const = 0;
 
@@ -713,6 +712,8 @@ public:
 	virtual bool environment_get_goghot_gi_enabled(RID p_env) const = 0;
 	virtual int environment_get_goghot_gi_quality(RID p_env) const = 0;
 	virtual void goghot_gi_set_effects(const Vector<RID> &p_effects) = 0;
+	// The registered effects include an auto exposure: views that get them skip the camera attributes' auto exposure.
+	virtual void goghot_gi_set_replaces_auto_exposure(bool p_enable) = 0;
 	void _goghot_gi_set_effects(const TypedArray<RID> &p_effects);
 
 	virtual Ref<Image> environment_bake_panorama(RID p_env, bool p_bake_irradiance, const Size2i &p_size) = 0;
@@ -1003,9 +1004,7 @@ public:
 	virtual uint64_t get_rendering_info(RSE::RenderingInfo p_info) = 0;
 	virtual String get_video_adapter_name() const = 0;
 	virtual String get_video_adapter_vendor() const = 0;
-#ifdef RD_ENABLED
 	virtual RenderingDeviceEnums::DeviceType get_video_adapter_type() const = 0;
-#endif // RD_ENABLED
 	virtual String get_video_adapter_api_version() const = 0;
 
 	virtual void set_frame_profiling_enabled(bool p_enable) = 0;

@@ -77,6 +77,7 @@ void main() {
 		float z = hash_f(seed + 3u) * 2.0 - 1.0;
 		float phi = 2.0 * PI * hash_f(seed + 4u);
 		vec3 dir = vec3(sqrt(max(0.0, 1.0 - z * z)) * vec2(cos(phi), sin(phi)), z);
+		dir.y = (((i % uint(max(fr.fog_grid.y, 1))) & 1u) == 0u) ? abs(dir.y) : -abs(dir.y); // even rays up, odd down
 		fog_rays[i] = vec4(shade_voxel_ray(origin, dir, 0.0), 1.0);
 		return;
 	}

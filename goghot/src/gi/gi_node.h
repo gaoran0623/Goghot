@@ -69,6 +69,7 @@ private:
 	// being put in a compositor.
 	bool environment_mode = false;
 	bool effects_registered = false;
+	bool exposure_registered = false;
 	void _register_effects(bool p_register);
 	godot::Ref<godot::Environment> _view_environment() const;
 
@@ -117,6 +118,8 @@ public:
 	void set_sky_from_environment(bool p_enable) { sky_from_environment = p_enable; }
 	bool get_sky_from_environment() const { return sky_from_environment; }
 	godot::Ref<GoghotScreenProbeGI> get_effect() const { return gi; }
+	godot::Ref<GoghotHistogramExposure> get_exposure() const;
+	void _feed_exposure();
 	void set_print_stats(bool p_enable) { print_stats = p_enable; }
 	void set_deformed_blas_cache(bool p_enable) { gi->set_deformed_blas_cache(p_enable); }
 	bool get_deformed_blas_cache() const { return gi->get_deformed_blas_cache(); }

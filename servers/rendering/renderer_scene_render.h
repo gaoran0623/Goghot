@@ -186,6 +186,7 @@ public:
 	bool environment_get_goghot_gi_enabled(RID p_env) const;
 	int environment_get_goghot_gi_quality(RID p_env) const;
 	void goghot_gi_set_effects(const Vector<RID> &p_effects);
+	void goghot_gi_set_replaces_auto_exposure(bool p_enable);
 	RID environment_get_volumetric_fog_gi_volume(RID p_env) const;
 	float environment_get_volumetric_fog_gi_volume_half_extent(RID p_env) const;
 

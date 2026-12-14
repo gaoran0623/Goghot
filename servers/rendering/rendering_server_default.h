@@ -407,6 +407,7 @@ public:
 
 	FUNC3(mesh_surface_set_material, RID, int, RID)
 	FUNC2RC(RID, mesh_surface_get_material, RID, int)
+	FUNC5(mesh_surface_set_cluster_lod, RID, int, const Vector<int32_t> &, const Vector<int32_t> &, const Vector<float> &)
 
 	FUNC2RC(RenderingServerTypes::SurfaceData, mesh_get_surface, RID, int)
 
@@ -898,6 +899,7 @@ public:
 	FUNC1RC(bool, environment_get_goghot_gi_enabled, RID)
 	FUNC1RC(int, environment_get_goghot_gi_quality, RID)
 	FUNC1(goghot_gi_set_effects, const Vector<RID> &)
+	FUNC1(goghot_gi_set_replaces_auto_exposure, bool)
 
 	FUNC11(environment_set_sdfgi, RID, bool, int, float, RSE::EnvironmentSDFGIYScale, bool, float, bool, float, float, float)
 	FUNC1(environment_set_sdfgi_ray_count, RSE::EnvironmentSDFGIRayCount)
@@ -1194,9 +1196,7 @@ public:
 #endif
 
 	virtual uint64_t get_rendering_info(RSE::RenderingInfo p_info) override;
-#ifdef RD_ENABLED
 	virtual RenderingDeviceEnums::DeviceType get_video_adapter_type() const override;
-#endif
 
 	virtual void set_frame_profiling_enabled(bool p_enable) override;
 	virtual Vector<RenderingServerTypes::FrameProfileArea> get_frame_profile() override;

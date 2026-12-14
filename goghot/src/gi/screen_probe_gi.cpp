@@ -17,6 +17,8 @@
 
 #include "gi/gi_ao_prep.glsl.gen.h"
 #include "gi/gi_ao_temporal.glsl.gen.h"
+#include "gi/gi_restir_resolve.glsl.gen.h"
+#include "gi/gi_restir_select.glsl.gen.h"
 #include "gi/gi_common.glsl.gen.h"
 #include "gi/gi_copy.glsl.gen.h"
 #include "gi/gi_debug.glsl.gen.h"
@@ -96,8 +98,9 @@ struct FrameUBO {
 	int32_t ao_grid[4];
 	float ao_params[4];
 	float filter_params[4];
+	int32_t nee_params[4];
 };
-static_assert(sizeof(FrameUBO) == 816, "Frame UBO layout");
+static_assert(sizeof(FrameUBO) == 832, "Frame UBO layout");
 
 void store(const Projection &p_m, float *r_out) {
 	for (int c = 0; c < 4; c++) {
@@ -141,7 +144,7 @@ void GoghotScreenProbeGI::_create_pipelines() {
 		return;
 	}
 	const char *bodies[PASS_MAX] = { GI_HZB_COPY_GLSL, GI_HZB_DOWN_GLSL, GI_PROBE_PLACE_GLSL, GI_PROBE_ADAPTIVE_GLSL, GI_RAY_SAMPLE_GLSL,
-		GI_TRACE_GLSL, GI_GATHER_GLSL, GI_FILTER_GLSL, GI_RESOLVE_GLSL, GI_TEMPORAL_GLSL, GI_FOG_ACCUMULATE_GLSL, GI_REFL_TRACE_GLSL, GI_REFL_RESOLVE_GLSL, GI_COPY_GLSL, GI_AO_PREP_GLSL, GI_AO_TEMPORAL_GLSL };
+		GI_TRACE_GLSL, GI_GATHER_GLSL, GI_FILTER_GLSL, GI_RESOLVE_GLSL, GI_TEMPORAL_GLSL, GI_FOG_ACCUMULATE_GLSL, GI_REFL_TRACE_GLSL, GI_REFL_RESOLVE_GLSL, GI_COPY_GLSL, GI_AO_PREP_GLSL, GI_AO_TEMPORAL_GLSL, GI_RESTIR_SELECT_GLSL, GI_RESTIR_RESOLVE_GLSL };
 	for (int i = 0; i < PASS_MAX; i++) {
 		Ref<RDShaderSource> src;
 		src.instantiate();
@@ -209,7 +212,7 @@ void GoghotScreenProbeGI::_free_sized() {
 		rd->free_rid(m);
 	}
 	hzb_mips.clear();
-	RID *rids[] = { &hzb, &probes, &counter, &adaptive_map, &rays, &ray_dirs, &guide[0], &guide[1], &guide_mapped, &ray_hits, &reservoirs[0], &reservoirs[1], &radiance, &filtered, &sh, &sh_filtered, &resolved, &history[0], &history[1], &aux[0], &aux[1], &moments[0], &moments[1], &prev_color, &refl_rays, &refl_history[0], &refl_history[1], &ao_rays, &ao_hist[0], &ao_hist[1] };
+	RID *rids[] = { &hzb, &probes, &counter, &adaptive_map, &rays, &ray_dirs, &guide[0], &guide[1], &guide_mapped, &ray_hits, &reservoirs[0], &reservoirs[1], &res_spatial, &vis_rays, &radiance, &filtered, &sh, &sh_filtered, &resolved, &history[0], &history[1], &aux[0], &aux[1], &moments[0], &moments[1], &prev_color, &refl_rays, &refl_history[0], &refl_history[1], &ao_rays, &ao_hist[0], &ao_hist[1] };
 	for (RID *r : rids) {
 		if (r->is_valid()) {
 			rd->free_rid(*r);
@@ -299,10 +302,12 @@ void GoghotScreenProbeGI::_ensure_size(const Vector2i &p_size) {
 	probes = rd->storage_buffer_create(total_probes * 32);
 	rays = rd->storage_buffer_create(total_probes * 32 * 16);
 	ray_dirs = rd->storage_buffer_create(total_probes * 32 * 16);
-	ray_hits = rd->storage_buffer_create(total_probes * 32 * 32); // 2 vec4 per ray
+	ray_hits = rd->storage_buffer_create(total_probes * 32 * 32 + total_probes * NEE_SAMPLES * 32); // 2 vec4 per ray, then 2 per emissive light sample
 	for (int i = 0; i < 2; i++) {
 		reservoirs[i] = rd->storage_buffer_create(total_probes * 32 * 48); // RESTIR_R x Reservoir
 	}
+	res_spatial = rd->storage_buffer_create(total_probes * 32 * 48);
+	vis_rays = rd->storage_buffer_create(total_probes * 32 * 32); // RESTIR_R x VisRay
 	// GUIDE_STRIDE / MAPPED_STRIDE vec4 per probe (gi_common.glsl: GUIDE_BINS / 4 + 2 and + 1).
 	guide[0] = rd->storage_buffer_create(total_probes * 10 * 16);
 	guide[1] = rd->storage_buffer_create(total_probes * 10 * 16);
@@ -468,6 +473,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	const bool world_active = world_tracing && requested != TRACER_C && world.is_ready() && scene &&
 			world.update_scene(*scene, deformed_geometry, tier_b ? GIWorldTracer::TIER_B_VOXEL : GIWorldTracer::TIER_A_RT);
 	active_tier = !world_active ? TRACER_C : (tier_b ? TRACER_B : TRACER_A);
+	world_rays_ready = active_tier == TRACER_A;
 	if (world_active && tier_b) {
 		world.voxel_setup(cam.origin, CLAMP(voxel_resolution, 32, 256) & ~3, MAX(voxel_size, 0.01f), f.vox_origin);
 		f.vox_params[0] = CLAMP(voxel_resolution, 32, 256) & ~3;
@@ -484,10 +490,12 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	f.cache_cell_scale = cache_cell_scale;
 	f.cache_max_frames = float(MAX(active_tier == TRACER_B ? voxel_cache_max_frames : cache_max_frames, 1));
 
-	// Fog GI volume: centered on the camera, snapped to whole voxels, half size = fog length.
-	const bool fog_active = world_active && fog_gi && scene->fog_enabled && scene->fog_length > 0.0f;
+	// GI volume (fog and transparent surfaces): centered on the camera, snapped to whole voxels, half size =
+	// fog length with volumetric fog, else gi_volume_extent.
+	const float gi_extent = (scene->fog_enabled && scene->fog_length > 0.0f) ? scene->fog_length : gi_volume_extent;
+	const bool fog_active = world_active && fog_gi && gi_extent > 0.0f;
 	const int fog_n = CLAMP(fog_resolution, 8, 128) & ~1;
-	const int fog_rpv = CLAMP(fog_rays_per_voxel, 1, 64);
+	const int fog_rpv = CLAMP(fog_rays_per_voxel, 2, 64) & ~1; // even: half up, half down
 	Vector3i fog_shift;
 	if (fog_active) {
 		if (fog_res_alloc != fog_n) {
@@ -499,7 +507,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 			tf->set_format(RD::DATA_FORMAT_R16G16B16A16_SFLOAT);
 			tf->set_width(fog_n);
 			tf->set_height(fog_n);
-			tf->set_depth(fog_n);
+			tf->set_depth(fog_n * 2); // all directions, then upper hemisphere
 			tf->set_usage_bits(RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
 			Ref<RDTextureView> tv;
 			tv.instantiate();
@@ -509,7 +517,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 			fog_res_alloc = fog_n;
 			fog_has_history = false;
 		}
-		const float voxel = 2.0f * scene->fog_length / float(fog_n);
+		const float voxel = 2.0f * gi_extent / float(fog_n);
 		const Vector3 cp = cam.origin / voxel;
 		const Vector3i cell(int(Math::floor(cp.x)), int(Math::floor(cp.y)), int(Math::floor(cp.z)));
 		fog_shift = fog_has_history ? cell - fog_center_cell : Vector3i();
@@ -544,6 +552,10 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	const uint32_t ao_ray_count = ao_active ? uint32_t(ao_size.x * ao_size.y) : 0u;
 	f.filter_params[1] = (restir && world_active && active_tier == TRACER_A) ? 1.0f : 0.0f; // ReSTIR needs the hit records
 	f.filter_params[2] = MAX(restir_history, 1.0f);
+	const bool restir_spatial_active = restir_spatial && f.filter_params[1] > 0.5f;
+	f.filter_params[3] = restir_spatial_active ? 1.0f : 0.0f;
+	f.nee_params[0] = (emissive_sampling && world_active && active_tier == TRACER_A && world.emissive_count() > 0) ? 1 : 0;
+	f.nee_params[1] = NEE_SAMPLES;
 	f.ao_grid[0] = ao_size.x;
 	f.ao_grid[1] = ao_size.y;
 	f.ao_grid[2] = ao_active ? 1 : 0;
@@ -644,11 +656,11 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 			world.voxel_update(frame_ubo);
 			world.voxel_trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, launch);
 		} else {
-			world.trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, ao_rays, ray_hits, launch);
+			world.trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, ao_rays, ray_hits, vis_rays, launch);
 		}
 	}
 	rd->capture_timestamp("goghot_gather");
-	const int64_t cl2 = rd->compute_list_begin();
+	int64_t cl2 = rd->compute_list_begin();
 	{ // Gather rays -> probe radiance
 		TypedArray<RDUniform> u;
 		u.push_back(buf(1, counter));
@@ -664,6 +676,31 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(buf(11, reservoirs[ping]));
 		u.push_back(buf(12, guide[ping ^ 1]));
 		_dispatch(cl2, PASS_GATHER, u, (total_probes + 63) / 64, 1);
+	}
+	if (restir_spatial_active) { // ReSTIR spatial reuse: select, visibility rays (second launch), resolve
+		{
+			TypedArray<RDUniform> u;
+			u.push_back(buf(1, probes));
+			u.push_back(buf(2, counter));
+			u.push_back(buf(3, reservoirs[ping]));
+			u.push_back(buf(4, res_spatial));
+			u.push_back(buf(5, vis_rays));
+			_dispatch(cl2, PASS_RESTIR_SELECT, u, (total_probes * 32 + 63) / 64, 1);
+		}
+		rd->compute_list_end();
+		world.trace(frame_ubo, probes, rays, counter, fog_active ? fog_rays : rays, refl_rays, ray_dirs, ao_rays, ray_hits, vis_rays, uint32_t(total_probes) * 32u, 1);
+		cl2 = rd->compute_list_begin();
+		{
+			TypedArray<RDUniform> u;
+			u.push_back(buf(1, probes));
+			u.push_back(buf(2, counter));
+			u.push_back(buf(3, reservoirs[ping]));
+			u.push_back(buf(4, res_spatial));
+			u.push_back(buf(5, vis_rays));
+			u.push_back(buf(6, radiance));
+			u.push_back(buf(7, sh));
+			_dispatch(cl2, PASS_RESTIR_RESOLVE, u, (total_probes + 63) / 64, 1);
+		}
 	}
 	{ // Probe filter
 		TypedArray<RDUniform> u;
@@ -735,16 +772,17 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	}
 	rd->compute_list_end();
 	if (fog_active) {
-		rd->texture_copy(fog_volume, fog_history, Vector3(), Vector3(), Vector3(fog_n, fog_n, fog_n), 0, 0, 0, 0);
+		rd->texture_copy(fog_volume, fog_history, Vector3(), Vector3(), Vector3(fog_n, fog_n, fog_n * 2), 0, 0, 0, 0);
 		fog_has_history = true;
 		const RID env = p_render_data->get_environment();
-		if (env != fog_env_bound || scene->fog_length != fog_extent_bound) {
+		const float gi_extent = (scene->fog_enabled && scene->fog_length > 0.0f) ? scene->fog_length : gi_volume_extent;
+		if (env != fog_env_bound || gi_extent != fog_extent_bound) {
 			if (fog_env_bound.is_valid() && env != fog_env_bound) {
 				RenderingServer::get_singleton()->environment_set_volumetric_fog_gi_volume(fog_env_bound, RID(), 0.0f);
 			}
-			RenderingServer::get_singleton()->environment_set_volumetric_fog_gi_volume(env, fog_volume, scene->fog_length);
+			RenderingServer::get_singleton()->environment_set_volumetric_fog_gi_volume(env, fog_volume, gi_extent);
 			fog_env_bound = env;
-			fog_extent_bound = scene->fog_length;
+			fog_extent_bound = gi_extent;
 		}
 	}
 	rd->capture_timestamp("goghot_cache_resolve");
@@ -847,6 +885,8 @@ Dictionary GoghotScreenProbeGI::get_stats() const {
 	d["instances"] = s.instances;
 	d["surfaces"] = s.surfaces;
 	d["triangles"] = int64_t(s.triangles);
+	d["unique_triangles"] = int64_t(s.unique_triangles);
+	d["unique_vertices"] = int64_t(s.unique_vertices);
 	d["deformed"] = s.deformed;
 	d["deformed_triangles"] = int64_t(s.deformed_triangles);
 	d["deformed_triangles_built"] = int64_t(s.deformed_triangles_built);
@@ -860,6 +900,23 @@ Dictionary GoghotScreenProbeGI::get_stats() const {
 void GoghotScreenProbeGI::set_scene_snapshot(std::shared_ptr<const GISceneSnapshot> p_scene) {
 	std::lock_guard<std::mutex> lock(scene_mutex);
 	pending_scene = std::move(p_scene);
+}
+
+bool GoghotScreenProbeGI::trace_visibility(const RID &p_vis_rays, uint32_t p_count) {
+	if (!world_rays_ready || p_count == 0 || !frame_ubo.is_valid()) {
+		return false;
+	}
+	// The launch binds the whole tracer set; only the visibility rays are read and written in this mode.
+	world.trace(frame_ubo, probes, rays, counter, rays, refl_rays, ray_dirs, ao_rays, ray_hits, p_vis_rays, p_count, 2);
+	return true;
+}
+
+bool GoghotScreenProbeGI::trace_radiance(const RID &p_rays, uint32_t p_count) {
+	if (!world_rays_ready || p_count == 0 || !frame_ubo.is_valid()) {
+		return false;
+	}
+	world.trace(frame_ubo, probes, rays, counter, rays, refl_rays, ray_dirs, ao_rays, ray_hits, p_rays, p_count, 3);
+	return true;
 }
 
 void GoghotScreenProbeGI::reset_history() {
@@ -905,8 +962,10 @@ void GoghotScreenProbeGI::_bind_methods() {
 	GOGHOT_BIND(Variant::BOOL, directional_probes, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::FLOAT, firefly_ratio, PROPERTY_HINT_RANGE, "0,32,0.1")
 	GOGHOT_BIND(Variant::FLOAT, firefly_clamp, PROPERTY_HINT_RANGE, "0,1024,1")
+	GOGHOT_BIND(Variant::BOOL, emissive_sampling, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::BOOL, restir, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::FLOAT, restir_history, PROPERTY_HINT_RANGE, "1,64,0.5")
+	GOGHOT_BIND(Variant::BOOL, restir_spatial, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::FLOAT, short_range_ao, PROPERTY_HINT_RANGE, "0,1,0.01")
 	GOGHOT_BIND(Variant::FLOAT, ao_radius, PROPERTY_HINT_RANGE, "0.25,8,0.05")
 	GOGHOT_BIND(Variant::INT, ao_stable_frames, PROPERTY_HINT_RANGE, "1,64,1")
@@ -925,6 +984,7 @@ void GoghotScreenProbeGI::_bind_methods() {
 	GOGHOT_BIND(Variant::BOOL, fog_gi, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::INT, fog_resolution, PROPERTY_HINT_RANGE, "8,128,2")
 	GOGHOT_BIND(Variant::INT, fog_rays_per_voxel, PROPERTY_HINT_RANGE, "1,64,1")
+	GOGHOT_BIND(Variant::FLOAT, gi_volume_extent, PROPERTY_HINT_RANGE, "0,512,1,suffix:m")
 	GOGHOT_BIND(Variant::INT, fog_max_frames, PROPERTY_HINT_RANGE, "1,256,1")
 	GOGHOT_BIND(Variant::BOOL, reflections, PROPERTY_HINT_NONE, "")
 	GOGHOT_BIND(Variant::BOOL, deformed_geometry, PROPERTY_HINT_NONE, "")

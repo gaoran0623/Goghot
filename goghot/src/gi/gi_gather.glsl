@@ -167,13 +167,32 @@ void main() {
 		bin_sum[c] += lum;
 		bin_count[c] += 1.0;
 	}
+	// Emissive light samples (gi_rt_raygen.glsl emissive_sample): their own estimator, added.
+	vec3 nee_e = vec3(0.0);
+	vec4 nee_r = vec4(0.0), nee_g = vec4(0.0), nee_b = vec4(0.0);
+	if (fr.nee_params.x != 0 && pr.pos.w > 0.5 && n > 0.0) {
+		float inv_s = 1.0 / float(fr.nee_params.y);
+		for (uint s = 0u; s < uint(fr.nee_params.y); s++) {
+			uint rec = nee_record(i, s);
+			vec4 a = ray_hits[rec];
+			vec3 d = ray_hits[rec + 1u].xyz;
+			if (a.w <= 0.0 || any(isnan(a.rgb)) || any(isinf(a.rgb))) {
+				continue;
+			}
+			nee_e += a.rgb * (max(dot(d, pr.normal.xyz), 0.0) * inv_s / PI);
+			vec4 y = vec4(SH_Y0, SH_Y1 * d) * inv_s;
+			nee_r += a.r * y;
+			nee_g += a.g * y;
+			nee_b += a.b * y;
+		}
+	}
 	if (fr.filter_params.y > 0.5) {
 		if (n > 0.0 && pr.pos.w > 0.5) {
 			vec4 rr, rg, rb;
-			radiance[i] = vec4(restir_probe(i, pr, v2w, nw, rr, rg, rb), 1.0);
-			sh[i * SH_STRIDE + 0u] = rr;
-			sh[i * SH_STRIDE + 1u] = rg;
-			sh[i * SH_STRIDE + 2u] = rb;
+			radiance[i] = vec4(restir_probe(i, pr, v2w, nw, rr, rg, rb) + nee_e, 1.0);
+			sh[i * SH_STRIDE + 0u] = rr + nee_r;
+			sh[i * SH_STRIDE + 1u] = rg + nee_g;
+			sh[i * SH_STRIDE + 2u] = rb + nee_b;
 		} else {
 			radiance[i] = vec4(0.0);
 			for (uint r = 0u; r < RESTIR_R; r++) {
@@ -188,11 +207,11 @@ void main() {
 			sh[i * SH_STRIDE + 2u] = vec4(0.0);
 		}
 	} else {
-		radiance[i] = n > 0.0 ? vec4(sum / n, 1.0) : vec4(0.0);
+		radiance[i] = n > 0.0 ? vec4(sum / n + nee_e, 1.0) : vec4(0.0);
 		float inv_n = n > 0.0 ? 1.0 / n : 0.0;
-		sh[i * SH_STRIDE + 0u] = sh_r * inv_n;
-		sh[i * SH_STRIDE + 1u] = sh_g * inv_n;
-		sh[i * SH_STRIDE + 2u] = sh_b * inv_n;
+		sh[i * SH_STRIDE + 0u] = sh_r * inv_n + nee_r;
+		sh[i * SH_STRIDE + 1u] = sh_g * inv_n + nee_g;
+		sh[i * SH_STRIDE + 2u] = sh_b * inv_n + nee_b;
 	}
 
 	bool prev_valid = mapped[i * MAPPED_STRIDE + GUIDE_VEC4].y > 0.5;
