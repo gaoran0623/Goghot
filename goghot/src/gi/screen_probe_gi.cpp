@@ -70,7 +70,7 @@ struct FrameUBO {
 	float near_plane;
 	int32_t has_history;
 	int32_t max_steps;
-	float pad_clip;
+	int32_t has_velocity;
 	float response_sigma;
 	float response_min_frames;
 	int32_t jitter;
@@ -249,6 +249,10 @@ void GoghotScreenProbeGI::_free_all() {
 	_free_sized();
 	_free_fog();
 	world.free();
+	if (velocity_dummy.is_valid()) {
+		rd->free_rid(velocity_dummy);
+		velocity_dummy = RID();
+	}
 	for (RID &s : debug_shaders) {
 		if (s.is_valid()) {
 			rd->free_rid(s);
@@ -450,6 +454,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	f.temporal_max_frames = float(MAX(temporal_max_frames, 1));
 	f.near_plane = near_plane;
 	f.has_history = (has_history && prev_color_valid) ? 1 : 0;
+	f.has_velocity = rb->has_texture("render_buffers", "velocity") ? 1 : 0;
 	f.max_steps = max_steps;
 	f.response_sigma = response_sigma;
 	f.response_min_frames = float(MAX(response_min_frames, 1));
@@ -570,6 +575,14 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 	rd->buffer_update(frame_ubo, 0, sizeof(f), ubo);
 
 	const RID depth = rb->get_depth_layer(0);
+	// This frame's motion vectors (requested with set_needs_motion_vectors, written by the depth pre-pass: engine
+	// patch 25), for objects that move relative to the camera (object_motion in gi_common.glsl).
+	const bool has_velocity = rb->has_texture("render_buffers", "velocity");
+	if (!velocity_dummy.is_valid()) {
+		velocity_dummy = _tex(RD::DATA_FORMAT_R16G16_SFLOAT, Vector2i(1, 1), 1, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT);
+	}
+	const RID velocity = has_velocity ? rb->get_velocity_layer(0) : velocity_dummy;
+	auto velocity_u = [&](int b) { return uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, b, nearest_sampler, velocity); };
 	const RID normal = rb->get_texture_slice("forward_clustered", "normal_roughness", 0, 0, 1, 1);
 	const RID ambient = rb->get_texture_slice("rbgi", "ambient", 0, 0, 1, 1);
 	const RID reflection = rb->get_texture_slice("rbgi", "reflection", 0, 0, 1, 1);
@@ -645,6 +658,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, nearest_sampler, ao_hist[ping ^ 1]));
 		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, nearest_sampler, aux[ping ^ 1]));
 		u.push_back(buf(5, ao_rays));
+		u.push_back(velocity_u(6));
 		_dispatch(cl, PASS_AO_PREP, u, (ao_size.x + 7) / 8, (ao_size.y + 7) / 8);
 	}
 	rd->compute_list_end();
@@ -733,6 +747,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, nearest_sampler, aux[ping ^ 1]));
 		u.push_back(buf(5, ao_rays));
 		u.push_back(img(6, ao_hist[ping]));
+		u.push_back(velocity_u(7));
 		_dispatch(cl2, PASS_AO_TEMPORAL, u, (ao_size.x + 7) / 8, (ao_size.y + 7) / 8);
 	}
 	{ // Temporal + output
@@ -749,6 +764,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, nearest_sampler, moments[ping ^ 1]));
 		u.push_back(img(11, moments[ping]));
 		u.push_back(uni(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 12, nearest_sampler, ao_hist[ping]));
+		u.push_back(velocity_u(13));
 		_dispatch(cl2, PASS_TEMPORAL, u, groups8.x, groups8.y);
 	}
 	if (reflections) { // Reflection resolve (full resolution) -> rbgi/reflection
@@ -761,6 +777,7 @@ void GoghotScreenProbeGI::_render_gi(RenderData *p_render_data) {
 		u.push_back(img(6, refl_history[ping]));
 		u.push_back(img(7, ambient));
 		u.push_back(img(8, reflection));
+		u.push_back(velocity_u(9));
 		_dispatch(cl2, PASS_REFL_RESOLVE, u, groups8.x, groups8.y);
 	}
 	if (fog_active) { // Fog GI volume accumulate (history -> volume), then keep a copy as next history.
@@ -932,6 +949,7 @@ void GoghotScreenProbeGI::_notification(int p_what) {
 GoghotScreenProbeGI::GoghotScreenProbeGI() {
 	set_effect_callback_type(EFFECT_CALLBACK_TYPE_PRE_OPAQUE);
 	set_provides_indirect_light(true);
+	set_needs_motion_vectors(true); // object motion in the temporal passes
 	_create_pipelines();
 }
 

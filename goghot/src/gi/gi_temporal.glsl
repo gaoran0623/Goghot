@@ -24,6 +24,7 @@ layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D reflect
 layout(set = 0, binding = 10) uniform sampler2D moments_prev; // fast EMA: rgb = color, a = luminance 2nd moment
 layout(rgba32f, set = 0, binding = 11) uniform restrict writeonly image2D moments_cur;
 layout(set = 0, binding = 12) uniform sampler2D ao_tex; // short-range AO (gi_ao_temporal.glsl), half resolution
+layout(set = 0, binding = 13) uniform sampler2D velocity_tex; // this frame's motion vectors (object_motion)
 
 const float FAST_FRAMES = 4.0;
 
@@ -57,18 +58,22 @@ void main() {
 		vec4 pv = fr.cur_to_prev_view * vec4(p, 1.0);
 		vec4 pc4 = fr.prev_proj * pv;
 		vec2 puv = (pc4.xy / pc4.w) * 0.5 + 0.5;
+		bool moving = pc4.w > 0.0 && object_motion(velocity_tex, uv, puv);
 		if (pc4.w > 0.0 && all(greaterThanEqual(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)))) {
 			ivec2 ppix = ivec2(puv * vec2(fr.size));
 			vec4 aux = texelFetch(aux_prev, ppix, 0);
 			vec4 hist = texelFetch(history_prev, ppix, 0);
 			vec4 mom = texelFetch(moments_prev, ppix, 0);
-			vec3 n_prev_expected = normalize(mat3(fr.cur_to_prev_view) * n);
-			float expected_lin = -pv.z;
+			vec3 n_prev_expected = moving ? n : normalize(mat3(fr.cur_to_prev_view) * n);
+			float expected_lin = moving ? -p.z : -pv.z;
 			bool ok = aux.w > 0.0 && hist.a > 0.0 &&
-					abs(aux.w - expected_lin) < expected_lin * 0.05 &&
+					abs(aux.w - expected_lin) < expected_lin * (moving ? 0.1 : 0.05) &&
 					dot(n_prev_expected, aux.xyz) > 0.8;
+			if (ok && moving) {
+				hist.a = min(hist.a, MOVING_MAX_FRAMES - 1.0);
+			}
 			if (ok && cur.w > 0.0) {
-				float count = min(hist.a + 1.0, fr.temporal_max_frames);
+				float count = min(hist.a + 1.0, moving ? MOVING_MAX_FRAMES : fr.temporal_max_frames);
 				float fa = 1.0 / min(count, FAST_FRAMES);
 				vec3 fast = mix(mom.rgb, cur.rgb, fa);
 				float fast_m2 = mix(mom.a, cur_l * cur_l, fa);

@@ -17,6 +17,7 @@ layout(set = 0, binding = 5) uniform sampler2D aux_prev; // GI aux of the previo
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D history_cur;
 layout(rgba16f, set = 0, binding = 7) uniform restrict readonly image2D ambient_in; // this frame's GI
 layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D reflection_out;
+layout(set = 0, binding = 9) uniform sampler2D velocity_tex; // this frame's motion vectors (object_motion)
 
 float decode_roughness(float w) {
 	return (w > 0.5 ? 1.0 - w : w) * (255.0 / 127.0);
@@ -87,14 +88,20 @@ void main() {
 		vec4 pv = fr.cur_to_prev_view * vec4(p, 1.0);
 		vec4 pc4 = fr.prev_proj * pv;
 		vec2 puv = (pc4.xy / pc4.w) * 0.5 + 0.5;
+		bool moving = pc4.w > 0.0 && object_motion(velocity_tex, uv, puv);
 		if (pc4.w > 0.0 && all(greaterThanEqual(puv, vec2(0.0))) && all(lessThan(puv, vec2(1.0)))) {
 			ivec2 ppix = ivec2(puv * vec2(fr.size));
 			vec4 aux = texelFetch(aux_prev, ppix, 0);
 			vec4 hist = texelFetch(history_prev, ppix, 0);
-			bool ok = aux.w > 0.0 && hist.a > 0.0 && abs(aux.w - (-pv.z)) < -pv.z * 0.05 &&
-					dot(normalize(mat3(fr.cur_to_prev_view) * n), aux.xyz) > 0.9;
+			float lin = moving ? -p.z : -pv.z;
+			bool ok = aux.w > 0.0 && hist.a > 0.0 && abs(aux.w - lin) < lin * (moving ? 0.1 : 0.05) &&
+					dot(moving ? n : normalize(mat3(fr.cur_to_prev_view) * n), aux.xyz) > 0.9;
 			if (ok) {
 				float max_frames = mix(fr.refl_params.y, fr.refl_params.z, clamp(rough / max(rough_max, 1e-3), 0.0, 1.0));
+				if (moving) {
+					max_frames = min(max_frames, MOVING_MAX_FRAMES);
+					hist.a = min(hist.a, max_frames - 1.0);
+				}
 				if (cur.w > 0.0) {
 					// Fireflies left after the gather: once the history is established, a frame may
 					// raise it by at most firefly_ratio x (a light switched on still ramps up within a
