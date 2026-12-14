@@ -336,6 +336,9 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 		case PIPELINE_VERSION_DEPTH_PASS_DP:
 			return ShaderVersion::SHADER_VERSION_DEPTH_PASS_DP + ubershader_base;
 		case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS:
+			if (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) {
+				return ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT + SHADER_VB_VERSION_DEPTH_NORMAL_ROUGHNESS_MOTION + (p_ubershader ? 1 : 0);
+			}
 			return ShaderVersion::SHADER_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS + ubershader_base;
 		case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI:
 			return ShaderVersion::SHADER_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI + ubershader_base;
@@ -547,7 +550,8 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 		switch (p_pipeline_key.version) {
 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS:
 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_MULTIVIEW:
-				blend_state = blend_state_depth_normal_roughness;
+				// With motion vectors the pre-pass also writes the velocity buffer.
+				blend_state = (p_pipeline_key.color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) ? blend_state_depth_normal_roughness_giprobe : blend_state_depth_normal_roughness;
 				break;
 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI:
 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_MULTIVIEW:
@@ -800,6 +804,12 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 				version += "#define MOTION_VECTORS\n";
 			}
 			shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_VB, version, false));
+		}
+		// Depth pre-pass with normal / roughness and motion vectors (SHADER_VB_VERSION_DEPTH_NORMAL_ROUGHNESS_MOTION),
+		// without and with the ubershader: effects that run before the opaque pass read this frame's motion.
+		for (uint32_t ubershader = 0; ubershader < 2; ubershader++) {
+			const String base_define = ubershader ? "\n#define UBERSHADER\n" : "";
+			shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_ADVANCED, base_define + "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MOTION_VECTORS\n", false));
 		}
 
 		Vector<uint64_t> dynamic_buffers;

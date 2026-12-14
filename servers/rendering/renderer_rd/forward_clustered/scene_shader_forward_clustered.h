@@ -82,7 +82,9 @@ public:
 		SHADER_VB_VERSION_ID = SHADER_VB_VERSION_LIGHTING + 4,
 		SHADER_VB_VERSION_NORMALS,
 		SHADER_VB_VERSION_VISIBILITY, // + 1 separate specular, + 2 motion vectors.
-		SHADER_VB_VERSION_COUNT = SHADER_VB_VERSION_VISIBILITY + 4
+		// Depth pre-pass with normal / roughness that also writes motion vectors (+ 1 ubershader).
+		SHADER_VB_VERSION_DEPTH_NORMAL_ROUGHNESS_MOTION = SHADER_VB_VERSION_VISIBILITY + 4,
+		SHADER_VB_VERSION_COUNT = SHADER_VB_VERSION_DEPTH_NORMAL_ROUGHNESS_MOTION + 2
 	};
 
 	enum PipelineVersion {
