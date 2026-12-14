@@ -136,6 +136,7 @@ class GoghotScreenProbeGI : public godot::CompositorEffect {
 	godot::RID pipelines[PASS_MAX];
 	godot::RID linear_sampler;
 	godot::RID nearest_sampler;
+	godot::RID velocity_dummy; // 1x1 zero motion vectors when the engine has none
 	godot::RID frame_ubo;
 	bool ready = false;
 

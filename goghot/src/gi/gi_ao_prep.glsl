@@ -9,6 +9,7 @@ layout(set = 0, binding = 2) uniform sampler2D normal_tex;
 layout(set = 0, binding = 3) uniform sampler2D ao_prev; // r = AO, g = history frames
 layout(set = 0, binding = 4) uniform sampler2D aux_prev; // view normal, linear depth (gi_temporal.glsl)
 layout(set = 0, binding = 5, std430) restrict writeonly buffer AORays { AORay ao_rays[]; };
+layout(set = 0, binding = 6) uniform sampler2D velocity_tex; // this frame's motion vectors (object_motion)
 
 void main() {
 	ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
@@ -30,7 +31,7 @@ void main() {
 	vec3 n = decode_normal(texelFetch(normal_tex, pix, 0));
 
 	// History frames at the reprojected position (validated like the GI history).
-	float frames = ao_history(p, n, ao_prev, aux_prev).g;
+	float frames = ao_history(p, n, uv, ao_prev, aux_prev, velocity_tex).g;
 	if (frames >= fr.ao_params.z && ((hash_u(idx) + uint(fr.frame)) & 3u) != 0u) {
 		ao_rays[idx] = none; // converged: trace one frame in four
 		return;

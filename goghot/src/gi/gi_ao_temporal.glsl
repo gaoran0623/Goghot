@@ -8,6 +8,7 @@ layout(set = 0, binding = 3) uniform sampler2D ao_prev;
 layout(set = 0, binding = 4) uniform sampler2D aux_prev;
 layout(set = 0, binding = 5, std430) restrict readonly buffer AORays { AORay ao_rays[]; };
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D ao_cur; // r AO, g frames, b linear depth
+layout(set = 0, binding = 7) uniform sampler2D velocity_tex; // this frame's motion vectors (object_motion)
 
 void main() {
 	ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
@@ -24,7 +25,7 @@ void main() {
 	vec2 uv = (vec2(pix) + 0.5) / vec2(fr.size);
 	vec3 p = view_from_depth(uv, depth);
 	vec3 n = decode_normal(texelFetch(normal_tex, pix, 0));
-	vec2 hist = ao_history(p, n, ao_prev, aux_prev);
+	vec2 hist = ao_history(p, n, uv, ao_prev, aux_prev, velocity_tex);
 	float s = ao_rays[idx].o.w > 0.0 ? ao_rays[idx].d.w : -1.0;
 	vec2 result = hist;
 	if (s >= 0.0) {

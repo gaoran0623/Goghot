@@ -25,7 +25,7 @@ layout(set = 0, binding = 0, std140) uniform Frame {
 	float near;
 	int has_history;
 	int max_steps;
-	float pad_clip;
+	int has_velocity; // engine motion vectors bound (object_motion)
 	float response_sigma; // temporal-variance response threshold (0 = off)
 	float response_min_frames; // history length floor when responding to change
 	int jitter; // 1 = jitter probe positions per frame (0 for debugging)
@@ -216,9 +216,27 @@ ivec2 ao_pixel(ivec2 hp) {
 	return min(hp * 2 + off, fr.size - 1);
 }
 
+// Objects moving relative to the camera (characters, rigid bodies, doors): the reprojection above follows the
+// camera only. Where this frame's motion vectors (uv offset to the previous frame, written by the depth pre-pass;
+// (-1, -1) where it drew nothing) differ from it by more than a pixel, puv is replaced by them and true is
+// returned: that history is checked against the current depth and normal (the surface moved with the object)
+// and kept for at most MOVING_MAX_FRAMES (its lighting changes as it moves).
+const float MOVING_MAX_FRAMES = 8.0;
+bool object_motion(sampler2D vel_tex, vec2 uv, inout vec2 puv) {
+	if (fr.has_velocity == 0) {
+		return false;
+	}
+	vec2 v = textureLod(vel_tex, uv, 0.0).xy;
+	if (v.x < -0.5 || length((v - (puv - uv)) * vec2(fr.size)) < 1.0) {
+		return false;
+	}
+	puv = uv + v;
+	return true;
+}
+
 // AO history (r = AO, g = frames) at the reprojected position of view point p, validated like the GI
 // history (previous linear depth and normal); (1, 0) when there is none.
-vec2 ao_history(vec3 p, vec3 n, sampler2D ao_prev, sampler2D aux_prev) {
+vec2 ao_history(vec3 p, vec3 n, vec2 uv, sampler2D ao_prev, sampler2D aux_prev, sampler2D vel_tex) {
 	if (fr.has_history == 0) {
 		return vec2(1.0, 0.0);
 	}
@@ -228,16 +246,21 @@ vec2 ao_history(vec3 p, vec3 n, sampler2D ao_prev, sampler2D aux_prev) {
 		return vec2(1.0, 0.0);
 	}
 	vec2 puv = (pc4.xy / pc4.w) * 0.5 + 0.5;
+	bool moving = object_motion(vel_tex, uv, puv);
 	if (any(lessThan(puv, vec2(0.0))) || any(greaterThanEqual(puv, vec2(1.0)))) {
 		return vec2(1.0, 0.0);
 	}
 	ivec2 ppix = ivec2(puv * vec2(fr.size));
 	vec4 aux = texelFetch(aux_prev, ppix, 0);
-	vec3 n_prev = normalize(mat3(fr.cur_to_prev_view) * n);
-	if (!(aux.w > 0.0 && abs(aux.w + pv.z) < -pv.z * 0.05 && dot(n_prev, aux.xyz) > 0.8)) {
+	vec3 n_prev = moving ? n : normalize(mat3(fr.cur_to_prev_view) * n);
+	float lin = moving ? -p.z : -pv.z;
+	if (!(aux.w > 0.0 && abs(aux.w - lin) < lin * (moving ? 0.1 : 0.05) && dot(n_prev, aux.xyz) > 0.8)) {
 		return vec2(1.0, 0.0);
 	}
 	vec2 h = texelFetch(ao_prev, min(ppix / 2, fr.ao_grid.xy - 1), 0).rg;
+	if (moving) {
+		h.g = min(h.g, MOVING_MAX_FRAMES);
+	}
 	return h.g > 0.0 ? h : vec2(1.0, 0.0);
 }
 

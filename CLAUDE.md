@@ -39,6 +39,7 @@
   22. cluster LOD 按页流式加载（`mesh_storage_cluster_stream.cpp`、`cluster_lod_cut.glsl`、Forward+）：≥4 MB 的静态 cluster LOD 表面加载时把 DAG 组打包成页（每页自带顶点，≤3072 顶点 / 4096 三角形），表面的顶点/属性/cluster 索引缓冲换成页池；根和最粗约 1/64 常驻；选切面时 cluster 所在页未驻留就跳过、更细的组未驻留就继续画自己并请求那一页；请求异步读回，从粗到细装入（每帧上限），池在全局预算内倍增，满了淘汰最久没用且无已驻留子页的页；约 10 秒没画的表面收回到常驻页；表面的 Godot LOD 换成常驻页内的切面（最细一级 + 误差逐级加倍的更粗级），远处实例直接画它、不跑切面 compute；实例的切面缓冲用到时才建、约 2 秒没用就释放；运行时设置的表面按页留在内存（导入的表面在磁盘，见补丁 23），`mesh_get_surface` 按页重建原数据；只在 Forward+ 流；被 MultiMesh / 粒子用到的网格改回整块常驻（它们不画 cluster）；项目设置 `rendering/mesh_lod/cluster_lod/streaming`（默认开）、`streaming_budget_mb`（默认 1024）（虚拟几何流式 S1；2026-12-12）
   23. cluster LOD 磁盘按页读取（`servers/rendering/cluster_lod_pages.*`、`modules/cluster_lod`、ArrayMesh、各渲染器 mesh storage）：导入时 ≥4 MB 可流的 cluster LOD 表面写页文件 `.godot/imported/cluster_pages/<md5>.clpages`，ArrayMesh 只存元数据 + 对页文件的外部资源引用（`ClusterLODPageFile`），导出插件一并打包；Forward+ 流式时只同步读常驻页，其余页由 IO 线程按需读，内存里不留整块数据；Mobile/Compatibility、`mesh_get_surface`、MultiMesh/粒子用到时从页文件重建整块数据（虚拟几何流式 S2；2026-12-12）
   24. 透明物体的间接光：开了外部 GI 时，屏幕 GI 缓冲是透明表面身后不透明表面的 GI，扩展在 ambient 缓冲的 alpha 里存 2 + 那个表面的视深（不透明 pass 取 min(alpha, 1)）；身后表面离得近（< 0.3 m，1.5 m 渐变）直接用它的 GI，离得远按自身位置从补丁 3 的 GI 体积取（按世界法线高度在上半球/下半球间混合；体积格子粗，室内单用它会偏亮），天空反射按体积亮度/天空环境光比例压暗；体积贴图只绑进透明 pass 的 uniform set（扩展每帧写它，绑进所有 pass 会让渲染图围绕这次写入排序，各 pass 无法重叠）（`render_forward_clustered.cpp`、`scene_forward_clustered*.glsl`；2026-12-14）
+  25. 深度预 pass 写运动矢量：在不透明 pass 之前运行、需要运动矢量的 CompositorEffect（Goghot GI 的时间重投影要知道物体自身的运动）存在时，单视图、无 MSAA 的"深度 + 法线粗糙度"预 pass 用带运动矢量的 shader 变体同时写 velocity 缓冲（预 pass 没画的像素是 (-1, -1)，不透明 pass 照常重写）（`render_forward_clustered.cpp`、`scene_shader_forward_clustered.*`、`scene_forward_clustered.glsl`；2026-12-14）
 - **主体全部放在 GDExtension**（仓库根目录 `goghot/`）：探针、追踪、缓存、降噪、曝光。
 - 编辑器工具是 GDScript 插件 `goghot/plugin/`（装到项目的 `addons/goghot/`，和 GDExtension 同目录）：检查器里"Bake Impostor"按钮一键烘焙八面体 impostor（远景植被 LOD，不属于 GI；2026-11-28 用户要求）；模型导入面板勾 goghot/impostor 即导入时自动烘焙（模型旁的 `<模型>_impostor/` 文件夹是开关，编辑器启动时补导入）；卡片为轮廓条带（2026-11-29）
 - commit 前缀：引擎补丁用 `[engine]`，扩展用 `[goghot]`，二者不混在同一个 commit。
@@ -53,6 +54,7 @@
 
 ## 架构
 统一 Final Gather + 可替换追踪器：
+- 时间累积：按相机重投影；运动矢量（引擎补丁 25）与相机重投影差一个像素以上的像素（移动的角色、物体）改按运动矢量取历史，按当前深度/法线校验，最多保留 8 帧（2026-12-14）
 - Screen Space Probes：默认 16×16 像素间距（`probe_spacing` 可配置；原规格 32，2026-11-19 按第 3 阶段数据改为 16）+ 深度/法线突变处自适应补点；每探针 16–32 条八面体方向光线，重要性采样；可分帧更新
 - 追踪顺序：屏幕追踪(HZB, 上一帧颜色) → 世界追踪器 → 天空
 - 世界追踪器档位：
